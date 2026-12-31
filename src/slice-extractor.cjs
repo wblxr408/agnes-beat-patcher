@@ -13,12 +13,78 @@ const POLICY_CODES = new Set([
   'POST_PATCH_INVARIANT_VIOLATION',
   'LOCKED_NODE_INTEGRITY_VIOLATION',
   'PROFILE_DRIFT_LOCK_BYPASS',
+  'PROFILE_DRIFT_DETECTED',
   'DELTA_RHYTHM_VIOLATION',
   'POLICY_AMBIGUITY_REJECTED',
   'HUMAN_LOCKED',
   'EMPTY_PATCH',
   'EMPTY_HEADING'
 ]);
+
+const DEFAULT_MAX_GUIDANCE_PER_TARGET = 5;
+
+function summarizeRejections(rejections, maxGuidancePerTarget = DEFAULT_MAX_GUIDANCE_PER_TARGET) {
+  const cap = Math.max(1, Math.floor(maxGuidancePerTarget || DEFAULT_MAX_GUIDANCE_PER_TARGET));
+  let totalCount = 0;
+  let conflictCount = 0;
+  let policyRejectionCount = 0;
+  const tail = [];
+
+  if (Array.isArray(rejections)) {
+    const len = rejections.length;
+    for (let i = 0; i < len; i++) {
+      const rej = rejections[i];
+      if (!rej) continue;
+      totalCount += 1;
+      const code = rej.code || 'PATCH_REJECTED';
+      if (CONFLICT_CODES.has(code)) conflictCount += 1;
+      if (POLICY_CODES.has(code)) policyRejectionCount += 1;
+    }
+    for (let i = len - 1; i >= 0 && tail.length < cap; i--) {
+      const rej = rejections[i];
+      if (!rej) continue;
+      tail.push(rej);
+    }
+    tail.reverse();
+  }
+
+  const recentEntries = new Array(tail.length);
+  for (let i = 0; i < tail.length; i++) {
+    const rej = tail[i];
+    const code = rej.code || 'PATCH_REJECTED';
+    recentEntries[i] = {
+      code,
+      detail: rej.detail || code,
+      ...(rej.field ? { field: rej.field } : {}),
+      ...(rej.phrase ? { phrase: rej.phrase } : {}),
+      ...(rej.currentNodeRev ? { currentNodeRev: rej.currentNodeRev } : {}),
+      ...(Array.isArray(rej.affectedLockedNodeIds) && rej.affectedLockedNodeIds.length > 0
+        ? { affectedLockedNodeIds: [...rej.affectedLockedNodeIds] }
+        : {}),
+      guidance: formatGuidanceLine(rej)
+    };
+  }
+
+  return {
+    __isRejectionSummary: true,
+    totalCount,
+    conflictCount,
+    policyRejectionCount,
+    maxGuidanceItems: cap,
+    recentEntries
+  };
+}
+
+function getCachedSummary(cacheEntry, bucketKey, list, maxGuidanceItems) {
+  const cap = Math.max(1, Math.floor(maxGuidanceItems || DEFAULT_MAX_GUIDANCE_PER_TARGET));
+  const key = `${bucketKey}:${cap}`;
+  let summary = cacheEntry.summaries.get(key);
+  if (!summary) {
+    summary = summarizeRejections(list, cap);
+    cacheEntry.summaries.set(key, summary);
+  }
+  return summary;
+}
 
 function getGroupedRejections(rejected) {
   const len = rejected.length;
@@ -48,7 +114,7 @@ function getGroupedRejections(rejected) {
     }
   }
 
-  const entry = { len, first, last, byNode, docWide, allValid };
+  const entry = { len, first, last, byNode, docWide, allValid, summaries: new Map() };
   rejectionGroupCache.set(rejected, entry);
   return entry;
 }
@@ -106,6 +172,9 @@ function formatGuidanceLine(rej) {
   }
   if (code === 'PROFILE_DRIFT_LOCK_BYPASS') {
     return `[${code}] ${detail}（请保留当前文档 Profile 的关键结构或锚点信号，避免导致已锁定节点失锁）`;
+  }
+  if (code === 'PROFILE_DRIFT_DETECTED') {
+    return `[${code}] ${detail}（请保留当前文档 Profile 的结构与节点标识，避免自动识别发生 Profile 漂移）`;
   }
   return `[${code}] ${detail}`;
 }
@@ -181,24 +250,28 @@ class PatchFeedbackTracker {
       return this.getSliceConfig(nodeId);
     }
 
-    // Collect relevant rejections for this node in O(1) amortized time
-    let nodeRejections = [];
-    if (Array.isArray(pregroupedRejections) && pregroupedRejections.length > 0) {
-      nodeRejections = pregroupedRejections.filter(Boolean);
+    // Collect or reuse a compact O(1)-mergeable rejection summary to prevent O(N^2) fan-out
+    let summary = null;
+    if (pregroupedRejections && pregroupedRejections.__isRejectionSummary === true && pregroupedRejections.totalCount > 0) {
+      summary = pregroupedRejections;
+    } else if (Array.isArray(pregroupedRejections) && pregroupedRejections.length > 0) {
+      summary = summarizeRejections(pregroupedRejections, this.maxGuidanceItems);
     } else if (result && Array.isArray(result.rejected) && result.rejected.length > 0) {
       const grouped = getGroupedRejections(result.rejected);
       const matched = grouped.byNode.get(nodeId);
       if (matched && matched.length > 0) {
-        nodeRejections = matched;
+        summary = summarizeRejections(matched, this.maxGuidanceItems);
       } else if (grouped.docWide.length > 0) {
-        nodeRejections = grouped.docWide;
-      } else {
-        nodeRejections = grouped.allValid;
+        summary = getCachedSummary(grouped, 'docWide', grouped.docWide, this.maxGuidanceItems);
+      } else if (grouped.allValid.length > 0) {
+        summary = getCachedSummary(grouped, 'allValid', grouped.allValid, this.maxGuidanceItems);
       }
     } else if (result && typeof result === 'object' && (result.code || result.detail)) {
-      nodeRejections = [result];
-    } else {
-      nodeRejections = [{ nodeId, code: 'PATCH_REJECTED', detail: '补丁应用失败' }];
+      summary = summarizeRejections([result], this.maxGuidanceItems);
+    }
+
+    if (!summary || summary.totalCount === 0) {
+      summary = summarizeRejections([{ nodeId, code: 'PATCH_REJECTED', detail: '补丁应用失败' }], this.maxGuidanceItems);
     }
 
     state.consecutiveFailures += 1;
@@ -208,18 +281,14 @@ class PatchFeedbackTracker {
     state.lastOutcome = 'failure';
     state.lastUpdatedAt = now;
 
-    for (const rej of nodeRejections) {
-      const code = rej.code || 'PATCH_REJECTED';
-      if (CONFLICT_CODES.has(code)) state.conflictCount += 1;
-      if (POLICY_CODES.has(code)) state.policyRejectionCount += 1;
+    state.conflictCount += summary.conflictCount;
+    state.policyRejectionCount += summary.policyRejectionCount;
 
+    for (let i = 0; i < summary.recentEntries.length; i++) {
+      const entry = summary.recentEntries[i];
       state.recentRejections.push({
-        code,
-        detail: rej.detail || code,
-        ...(rej.field ? { field: rej.field } : {}),
-        ...(rej.phrase ? { phrase: rej.phrase } : {}),
-        ...(rej.currentNodeRev ? { currentNodeRev: rej.currentNodeRev } : {}),
-        guidance: formatGuidanceLine(rej),
+        ...entry,
+        ...(entry.affectedLockedNodeIds ? { affectedLockedNodeIds: [...entry.affectedLockedNodeIds] } : {}),
         timestamp: now
       });
     }
@@ -257,7 +326,10 @@ class PatchFeedbackTracker {
       totalSuccesses: state.totalSuccesses,
       conflictCount: state.conflictCount,
       policyRejectionCount: state.policyRejectionCount,
-      recentRejections: state.recentRejections.map((r) => ({ ...r })),
+      recentRejections: state.recentRejections.map((r) => ({
+        ...r,
+        ...(r.affectedLockedNodeIds ? { affectedLockedNodeIds: [...r.affectedLockedNodeIds] } : {})
+      })),
       guidance: state.recentRejections.map((r) => r.guidance),
       lastOutcome: state.lastOutcome
     };
@@ -530,5 +602,6 @@ function extractMinimalEditSlice(graph, targetNodeId, {
 
 module.exports = {
   extractMinimalEditSlice,
-  PatchFeedbackTracker
+  PatchFeedbackTracker,
+  summarizeRejections
 };

@@ -7,8 +7,10 @@ const WECHAT_SELF_CHECK_H2_RE = /^[ ]{0,3}##\s*自检/;
 const WECHAT_SHARED_H2_RE = /^[ ]{0,3}##\s*(?:候选标题|封面文案)/;
 const WECHAT_BODY_H2_RE = /^[ ]{0,3}##\s*正文(?:[ \t]|$)/;
 const XHS_SECTION_H2_RE = /^[ ]{0,3}##\s*(?:笔记标题|封面图|互动引导|话题标签|标签)(?:[ \t]|$)/;
-const XHS_HASHTAG_LINE_RE = /^[ \t]*(?:#[^\s#\[\]]+(?:[ \t]+#[^\s#\[\]]+)+|#(?!\d+(?:[ \t]*$|[ \t]*\[))[^\s#\[\]]+(?:[ \t]*\[[A-Z]+-[A-Za-z0-9_-]+\])*[ \t]*$)/;
+const XHS_HASHTAG_LINE_RE = /^[ \t]*(?:#[^\s#\[\]]+(?:[ \t]+#[^\s#\[\]]+)+|#(?!\d+(?:[ \t]*$|[ \t]*\[))[^\s#\[\]]+)(?:[ \t]*\[[A-Z]+-[A-Za-z0-9_-]+\])*[ \t]*$/;
+const XHS_HASHTAG_TOKEN_RE = /(?:^|[ \t])#[^\s#\[\]]+/g;
 const PRD_HEADER_RE = /(?:^|\b)(?:PRD|RFC|Requirements?|Functional Requirements?|Non-Functional Requirements?|API\s+(?:Design|Spec(?:ification)?|Contract)|Acceptance\s+Criteria|SLA|Risks?(?:\s*&\s*Mitigations?)?|KPIs?|Milestones?)(?:\b|$)|(?:需求背景|功能需求|非功能需求|接口设计|接口规范|验收标准|性能指标|风险评估|技术方案)/i;
+const PRD_EXPLICIT_TITLE_RE = /(?:^|\b)(?:PRD|RFC)(?:\b|$)|(?:产品需求文档|需求规格说明书)/i;
 const FEISHU_HEADER_RE = /(?:^|\b)(?:SOP|Meeting\s+(?:Notes?|Minutes?|Memo)|Weekly\s+Report|Action\s+Items?|Decisions?|Runbook|Postmortem)(?:\b|$)|(?:标准操作|操作流程|会议纪要|周报|行动项|决策记录|待办事项|执行清单|发布流程)/i;
 const FEISHU_CALLOUT_RE = /^[ ]{0,3}(?:>[ \t]*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]|>[ \t]*(?:💡|⚠️|📌|✅|❗)|:::[ \t]*callout\b)/i;
 const CHECKLIST_RE = /^[ ]{0,3}[-*+][ \t]+\[[ xX]\][ \t]+/;
@@ -302,8 +304,11 @@ function inspectMarkdownSignals(markdown) {
   let wechatBodyH3Count = 0;
   let xhsSectionH2Count = 0;
   let xhsHashtagLines = 0;
+  let xhsHashtagCount = 0;
   let xhsKeywordHits = 0;
   let prdHeaderHits = 0;
+  let prdExplicitTitleHits = 0;
+  let prdApprovedHeadingHits = 0;
   let feishuHeaderHits = 0;
   let feishuCalloutHits = 0;
   let checklistHits = 0;
@@ -343,7 +348,11 @@ function inspectMarkdownSignals(markdown) {
       inWechatBodySection = false;
     }
     if (XHS_SECTION_H2_RE.test(line)) xhsSectionH2Count++;
-    if (XHS_HASHTAG_LINE_RE.test(line)) xhsHashtagLines++;
+    if (XHS_HASHTAG_LINE_RE.test(line)) {
+      xhsHashtagLines++;
+      const tagMatches = line.match(XHS_HASHTAG_TOKEN_RE);
+      xhsHashtagCount += tagMatches ? tagMatches.length : 1;
+    }
     if (/(?:小红书|种草|姐妹们|家人们|点赞收藏)/.test(line)) xhsKeywordHits++;
     if (FEISHU_CALLOUT_RE.test(line)) feishuCalloutHits++;
     if (CHECKLIST_RE.test(line)) checklistHits++;
@@ -355,6 +364,8 @@ function inspectMarkdownSignals(markdown) {
       headings.push({ lineIdx: i, level, text });
       if (inWechatBodySection && level === 3) wechatBodyH3Count++;
       if (PRD_HEADER_RE.test(text)) prdHeaderHits++;
+      if (PRD_EXPLICIT_TITLE_RE.test(text)) prdExplicitTitleHits++;
+      if (PRD_ACCEPTANCE_SLA_RE.test(text) && PRD_APPROVED_MARKER_RE.test(text)) prdApprovedHeadingHits++;
       if (FEISHU_HEADER_RE.test(text)) feishuHeaderHits++;
     }
 
@@ -367,6 +378,18 @@ function inspectMarkdownSignals(markdown) {
     }
   }
 
+  const h1Count = headings.reduce((acc, h) => acc + (h.level === 1 ? 1 : 0), 0);
+  const prdStandaloneApprovedH1 = Boolean(
+    headings.length > 0 &&
+    headings[0].level === 1 &&
+    h1Count === 1 &&
+    PRD_ACCEPTANCE_SLA_RE.test(headings[0].text) &&
+    PRD_APPROVED_MARKER_RE.test(headings[0].text)
+  );
+  const prdApprovedSectionHits = prdStandaloneApprovedH1
+    ? Math.max(0, prdApprovedHeadingHits - 1)
+    : prdApprovedHeadingHits;
+
   return {
     headings,
     wechatSelfCheckH2Count,
@@ -376,8 +399,12 @@ function inspectMarkdownSignals(markdown) {
     wechatBodyH3Count,
     xhsSectionH2Count,
     xhsHashtagLines,
+    xhsHashtagCount,
     xhsKeywordHits,
     prdHeaderHits,
+    prdExplicitTitleHits,
+    prdStandaloneApprovedH1,
+    prdApprovedSectionHits,
     feishuHeaderHits,
     feishuCalloutHits,
     checklistHits,
@@ -496,6 +523,18 @@ function detectDocumentProfile(markdown, { registry = defaultRegistry } = {}) {
     scores['prd-spec'] += sig.prdHeaderHits * 3;
     reasons['prd-spec'].push(`matched ${sig.prdHeaderHits} PRD/RFC section heading(s)`);
   }
+  if (sig.prdExplicitTitleHits > 0) {
+    scores['prd-spec'] += Math.min(6, sig.prdExplicitTitleHits * 3);
+    reasons['prd-spec'].push(`matched ${sig.prdExplicitTitleHits} explicit PRD/RFC title heading(s)`);
+  }
+  if (sig.prdStandaloneApprovedH1) {
+    scores['prd-spec'] = Math.max(scores['prd-spec'] + 4, 7);
+    reasons['prd-spec'].push('matched standalone approved Acceptance/SLA H1 heading');
+  }
+  if (sig.prdApprovedSectionHits > 0) {
+    scores['prd-spec'] += Math.min(4, sig.prdApprovedSectionHits * 2);
+    reasons['prd-spec'].push(`matched ${sig.prdApprovedSectionHits} approved Acceptance/SLA section heading(s)`);
+  }
 
   // Xiaohongshu post scoring
   const xhsAnchors = sig.anchorCounts.HOOK + sig.anchorCounts.IMG + sig.anchorCounts.TAG;
@@ -507,15 +546,26 @@ function detectDocumentProfile(markdown, { registry = defaultRegistry } = {}) {
     scores['xiaohongshu-post'] += 4 + sig.xhsSectionH2Count * 4;
     reasons['xiaohongshu-post'].push(`matched ${sig.xhsSectionH2Count} Xiaohongshu section header(s)`);
   }
+  const hasStrongHashtagEvidence = sig.xhsHashtagLines > 0 && (
+    sig.xhsHashtagCount >= 2 ||
+    xhsAnchors > 0 ||
+    sig.xhsSectionH2Count > 0
+  );
   if (sig.xhsHashtagLines > 0) {
-    scores['xiaohongshu-post'] += 6 + sig.xhsHashtagLines * 2;
-    reasons['xiaohongshu-post'].push(`matched ${sig.xhsHashtagLines} hashtag line(s)`);
+    if (hasStrongHashtagEvidence) {
+      scores['xiaohongshu-post'] += 6 + sig.xhsHashtagLines * 2;
+      reasons['xiaohongshu-post'].push(`matched ${sig.xhsHashtagLines} hashtag line(s) (${sig.xhsHashtagCount} tag(s))`);
+    } else {
+      // A lone single hashtag (e.g. trailing "#release") without XHS anchors, multiple tags, or XHS structure is only weak evidence
+      scores['xiaohongshu-post'] += 2;
+      reasons['xiaohongshu-post'].push('matched 1 lone hashtag line (weak signal)');
+    }
   }
   if (sig.xhsKeywordHits > 0) {
     scores['xiaohongshu-post'] += Math.min(4, sig.xhsKeywordHits * 2);
     reasons['xiaohongshu-post'].push('matched Xiaohongshu style markers');
   }
-  const hasStrongXhsSignal = xhsAnchors > 0 || sig.xhsSectionH2Count > 0 || sig.xhsHashtagLines > 0;
+  const hasStrongXhsSignal = xhsAnchors > 0 || sig.xhsSectionH2Count > 0 || hasStrongHashtagEvidence;
   if (hasStrongXhsSignal && sig.wechatSharedH2Count > 0) {
     scores['xiaohongshu-post'] += Math.min(4, sig.wechatSharedH2Count * 2);
   }

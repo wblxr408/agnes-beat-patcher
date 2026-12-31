@@ -12,6 +12,7 @@ const {
   CALLOUT_CLOSE_RE
 } = require('./beat-graph.cjs');
 const { detectDocumentProfile } = require('./profiles.cjs');
+const { summarizeRejections } = require('./slice-extractor.cjs');
 
 const INVISIBLE_FORMAT_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u2069\u00AD\uFEFF]/g;
 const LINE_BREAK_RE = /[\r\n\u2028\u2029]/;
@@ -317,7 +318,7 @@ function groupRejectionsByNode(rejected) {
   return { byNode, docWide };
 }
 
-function recordFeedbackIfProvided(feedbackTracker, result, patches) {
+function recordFeedbackIfProvided(feedbackTracker, result, patches, { attributeToAttemptedTargets = false } = {}) {
   if (!feedbackTracker || typeof feedbackTracker.recordPatchResult !== 'function') return;
   if (result.ok) {
     for (const item of result.applied || []) {
@@ -326,17 +327,53 @@ function recordFeedbackIfProvided(feedbackTracker, result, patches) {
     return;
   }
 
+  const maxGuidancePerTarget =
+    Number.isInteger(feedbackTracker.maxGuidanceItems) && feedbackTracker.maxGuidanceItems > 0
+      ? feedbackTracker.maxGuidanceItems
+      : 5;
+
+  // Transaction rollbacks (e.g. profile drift or post-patch structural invariant violations)
+  // attribute failure guidance to the attempted patch target node(s), never to untouched locked nodes.
+  if (attributeToAttemptedTargets && Array.isArray(patches)) {
+    const attemptedIds = [];
+    const seenAttempted = new Set();
+    for (let i = 0; i < patches.length; i++) {
+      const p = patches[i];
+      if (p && p.nodeId && !seenAttempted.has(p.nodeId)) {
+        seenAttempted.add(p.nodeId);
+        attemptedIds.push(p.nodeId);
+      }
+    }
+    if (attemptedIds.length > 0) {
+      const rollbackSummary = summarizeRejections(result.rejected, maxGuidancePerTarget);
+      for (let i = 0; i < attemptedIds.length; i++) {
+        feedbackTracker.recordPatchResult(attemptedIds[i], result, rollbackSummary);
+      }
+      return;
+    }
+  }
+
   const { byNode, docWide } = groupRejectionsByNode(result.rejected);
+  // Pre-aggregate doc-wide rejection counts and bounded top-K guidance ONCE in O(N)
+  const docWideSummary = docWide.length > 0
+    ? summarizeRejections(docWide, maxGuidancePerTarget)
+    : null;
+  const docWideResult = docWide.length > 0
+    ? { ...result, rejected: docWide }
+    : null;
+
   if (byNode.size > 0) {
     for (const [nid, nodeRejections] of byNode.entries()) {
-      feedbackTracker.recordPatchResult(nid, { ...result, rejected: nodeRejections }, nodeRejections);
+      const nodeSummary = summarizeRejections(nodeRejections, maxGuidancePerTarget);
+      feedbackTracker.recordPatchResult(nid, { ...result, rejected: nodeRejections }, nodeSummary);
     }
-    if (docWide.length > 0 && Array.isArray(patches)) {
+    if (docWideSummary && Array.isArray(patches)) {
       const seenPatched = new Set();
-      for (const p of patches) {
+      for (let i = 0; i < patches.length; i++) {
+        const p = patches[i];
         if (p && p.nodeId && !byNode.has(p.nodeId) && !seenPatched.has(p.nodeId)) {
           seenPatched.add(p.nodeId);
-          feedbackTracker.recordPatchResult(p.nodeId, { ...result, rejected: docWide }, docWide);
+          feedbackTracker.recordPatchResult(p.nodeId, docWideResult, docWideSummary);
         }
       }
     }
@@ -344,14 +381,14 @@ function recordFeedbackIfProvided(feedbackTracker, result, patches) {
   }
 
   if (Array.isArray(patches)) {
-    const failedIds = new Set();
-    for (const p of patches) {
-      if (p && p.nodeId) failedIds.add(p.nodeId);
-    }
-    const fallbackResult = docWide.length > 0 ? { ...result, rejected: docWide } : result;
-    const pregrouped = docWide.length > 0 ? docWide : null;
-    for (const nid of failedIds) {
-      feedbackTracker.recordPatchResult(nid, fallbackResult, pregrouped);
+    const seenFailed = new Set();
+    const fallbackResult = docWideResult || result;
+    for (let i = 0; i < patches.length; i++) {
+      const p = patches[i];
+      if (p && p.nodeId && !seenFailed.has(p.nodeId)) {
+        seenFailed.add(p.nodeId);
+        feedbackTracker.recordPatchResult(p.nodeId, fallbackResult, docWideSummary);
+      }
     }
   }
 }
@@ -753,7 +790,7 @@ function applyBeatPatches(markdown, patches = [], {
       warnings: [],
       markdown
     };
-    recordFeedbackIfProvided(feedbackTracker, failRes, patches);
+    recordFeedbackIfProvided(feedbackTracker, failRes, patches, { attributeToAttemptedTargets: true });
     return failRes;
   }
 
@@ -766,21 +803,31 @@ function applyBeatPatches(markdown, patches = [], {
   );
 
   if (invariantViolations.length > 0) {
+    const affectedLockedNodeIds = invariantViolations
+      .filter((v) => v.code === 'LOCKED_NODE_INTEGRITY_VIOLATION' && v.nodeId)
+      .map((v) => v.nodeId);
+    const attemptedNodeIds = [...seenTargets];
+    const enrichedViolations = invariantViolations.map((v) => ({
+      ...v,
+      attemptedNodeIds,
+      ...(affectedLockedNodeIds.length > 0 ? { affectedLockedNodeIds } : {})
+    }));
     const failRes = {
       ok: false,
       docRev: beforeDocRev,
       profileId: graph.profileId,
       applied: [],
-      rejected: invariantViolations,
+      rejected: enrichedViolations,
       warnings: [],
       markdown
     };
-    recordFeedbackIfProvided(feedbackTracker, failRes, patches);
+    recordFeedbackIfProvided(feedbackTracker, failRes, patches, { attributeToAttemptedTargets: true });
     return failRes;
   }
 
-  // When automatic profile selection was used, verify candidateMarkdown does not drift to another
-  // profile in a way that invalidates any previously auto-locked or locked node.
+  // When automatic profile selection was used, ALWAYS compare detectDocumentProfile(nextMarkdown)
+  // against beforeProfileId and re-parse under profile: 'auto' on drift to verify ALL node IDs,
+  // kinds, locks, headings, contents, and revisions match — even when no nodes are locked.
   const usedAutoProfile = !profile || profile === 'auto';
   if (usedAutoProfile) {
     const detectedAfter = detectDocumentProfile(nextMarkdown);
@@ -788,69 +835,142 @@ function applyBeatPatches(markdown, patches = [], {
       const protectedLockedBefore = beforeSnapshot.filter(
         (b) => b.humanLocked && (!seenTargets.has(b.nodeId) || !allowUnlockOverride)
       );
-      if (protectedLockedBefore.length > 0) {
-        let autoNextGraph = null;
-        let autoParseErr = null;
-        try {
-          autoNextGraph = parseBeatGraph(nextMarkdown, {
-            lockedNodeIds,
-            profile: 'auto',
-            anchorPrefixes,
-            autoLockApprovedSections,
-            lockAcceptanceSections
-          });
-        } catch (err) {
-          autoParseErr = err;
-        }
+      const attemptedNodeIds = [...seenTargets];
 
-        const driftViolations = [];
-        if (autoParseErr) {
+      let autoNextGraph = null;
+      let autoParseErr = null;
+      try {
+        autoNextGraph = parseBeatGraph(nextMarkdown, {
+          lockedNodeIds,
+          profile: 'auto',
+          anchorPrefixes,
+          autoLockApprovedSections,
+          lockAcceptanceSections
+        });
+      } catch (err) {
+        autoParseErr = err;
+      }
+
+      const driftViolations = [];
+      if (autoParseErr) {
+        if (protectedLockedBefore.length > 0) {
+          const affectedLockedNodeIds = protectedLockedBefore.map((b) => b.nodeId);
           driftViolations.push({
-            nodeId: protectedLockedBefore[0].nodeId,
+            nodeId: affectedLockedNodeIds[0],
+            affectedLockedNodeIds,
+            attemptedNodeIds,
             code: 'PROFILE_DRIFT_LOCK_BYPASS',
             beforeProfileId: graph.profileId,
             afterProfileId: detectedAfter.profileId,
             detail: `补丁导致自动识别 Profile 从 "${graph.profileId}" 漂移为 "${detectedAfter.profileId}" 且重解析失败，危及已锁定节点，已原子回滚：${autoParseErr.message}`
           });
         } else {
-          for (const before of protectedLockedBefore) {
-            const afterNode = autoNextGraph.nodeMap[before.nodeId];
-            const autoLockLost = before.autoLocked && (!afterNode || !afterNode.autoLocked);
-            const lockInvalidated =
-              !afterNode ||
-              !afterNode.humanLocked ||
-              autoLockLost ||
-              afterNode.kind !== before.kind ||
-              afterNode.nodeRev !== before.nodeRev ||
-              afterNode.heading !== before.heading ||
-              afterNode.content !== before.content;
-            if (lockInvalidated) {
-              driftViolations.push({
-                nodeId: before.nodeId,
-                code: 'PROFILE_DRIFT_LOCK_BYPASS',
-                beforeProfileId: graph.profileId,
-                afterProfileId: detectedAfter.profileId,
-                expectedNodeRev: before.nodeRev,
-                currentNodeRev: afterNode ? afterNode.nodeRev : null,
-                detail: `补丁导致自动识别 Profile 从 "${graph.profileId}" 漂移为 "${detectedAfter.profileId}"，使已锁定节点 ${before.nodeId} 失锁或身份失效，已原子回滚`
-              });
-            }
+          driftViolations.push({
+            nodeId: null,
+            attemptedNodeIds,
+            code: 'PROFILE_DRIFT_DETECTED',
+            beforeProfileId: graph.profileId,
+            afterProfileId: detectedAfter.profileId,
+            detail: `补丁导致自动识别 Profile 从 "${graph.profileId}" 漂移为 "${detectedAfter.profileId}" 且自动重解析失败，已原子回滚：${autoParseErr.message}`
+          });
+        }
+      } else {
+        const invalidatedLocked = [];
+        for (const before of protectedLockedBefore) {
+          const afterNode = autoNextGraph.nodeMap[before.nodeId];
+          const autoLockLost = before.autoLocked && (!afterNode || !afterNode.autoLocked);
+          const lockInvalidated =
+            !afterNode ||
+            !afterNode.humanLocked ||
+            autoLockLost ||
+            afterNode.kind !== before.kind ||
+            afterNode.nodeRev !== before.nodeRev ||
+            afterNode.heading !== before.heading ||
+            afterNode.content !== before.content;
+          if (lockInvalidated) {
+            invalidatedLocked.push({ before, afterNode });
           }
         }
 
-        if (driftViolations.length > 0) {
-          const failRes = {
-            ok: false,
-            docRev: beforeDocRev,
-            profileId: graph.profileId,
-            applied: [],
-            rejected: driftViolations,
-            warnings: [],
-            markdown
-          };
-          recordFeedbackIfProvided(feedbackTracker, failRes, patches);
-          return failRes;
+        if (invalidatedLocked.length > 0) {
+          const affectedLockedNodeIds = invalidatedLocked.map((item) => item.before.nodeId);
+          for (const { before, afterNode } of invalidatedLocked) {
+            driftViolations.push({
+              nodeId: before.nodeId,
+              affectedLockedNodeIds,
+              attemptedNodeIds,
+              code: 'PROFILE_DRIFT_LOCK_BYPASS',
+              beforeProfileId: graph.profileId,
+              afterProfileId: detectedAfter.profileId,
+              expectedNodeRev: before.nodeRev,
+              currentNodeRev: afterNode ? afterNode.nodeRev : null,
+              detail: `补丁导致自动识别 Profile 从 "${graph.profileId}" 漂移为 "${detectedAfter.profileId}"，使已锁定节点 ${before.nodeId} 失锁或身份失效，已原子回滚`
+            });
+          }
+        } else {
+          const structuralMismatches = [];
+          let firstDriftedNodeId = null;
+
+          if (autoNextGraph.nodes.length !== nextGraph.nodes.length) {
+            structuralMismatches.push(
+              `节点数量变化（${nextGraph.nodes.length} -> ${autoNextGraph.nodes.length}）`
+            );
+          }
+
+          const checkLen = Math.min(nextGraph.nodes.length, autoNextGraph.nodes.length);
+          for (let i = 0; i < checkLen; i++) {
+            const expectedNode = nextGraph.nodes[i];
+            const autoNode = autoNextGraph.nodes[i];
+            if (
+              autoNode.nodeId !== expectedNode.nodeId ||
+              autoNode.kind !== expectedNode.kind ||
+              autoNode.nodeRev !== expectedNode.nodeRev ||
+              Boolean(autoNode.humanLocked) !== Boolean(expectedNode.humanLocked) ||
+              Boolean(autoNode.autoLocked) !== Boolean(expectedNode.autoLocked) ||
+              autoNode.heading !== expectedNode.heading ||
+              autoNode.content !== expectedNode.content
+            ) {
+              if (!firstDriftedNodeId) firstDriftedNodeId = expectedNode.nodeId;
+              structuralMismatches.push(
+                `节点 ${expectedNode.nodeId} 发生结构/身份/锁态或修订号偏移（${autoNode.nodeId}/${autoNode.kind}, rev ${expectedNode.nodeRev} -> ${autoNode.nodeRev}）`
+              );
+              if (structuralMismatches.length >= 5) break;
+            }
+          }
+
+          if (structuralMismatches.length === 0 && autoNextGraph.docRev !== nextGraph.docRev) {
+            structuralMismatches.push(
+              `docRev 不一致（${nextGraph.docRev} -> ${autoNextGraph.docRev}）`
+            );
+          }
+
+          if (structuralMismatches.length > 0) {
+            driftViolations.push({
+              nodeId: firstDriftedNodeId,
+              attemptedNodeIds,
+              code: 'PROFILE_DRIFT_DETECTED',
+              beforeProfileId: graph.profileId,
+              afterProfileId: detectedAfter.profileId,
+              beforeDocRev: nextGraph.docRev,
+              afterDocRev: autoNextGraph.docRev,
+              detail: `补丁导致自动识别 Profile 从 "${graph.profileId}" 漂移为 "${detectedAfter.profileId}" 并改变文档结构/节点身份/修订号（${structuralMismatches.join('；')}），已原子回滚`
+            });
+          }
         }
+      }
+
+      if (driftViolations.length > 0) {
+        const failRes = {
+          ok: false,
+          docRev: beforeDocRev,
+          profileId: graph.profileId,
+          applied: [],
+          rejected: driftViolations,
+          warnings: [],
+          markdown
+        };
+        recordFeedbackIfProvided(feedbackTracker, failRes, patches, { attributeToAttemptedTargets: true });
+        return failRes;
       }
     }
   }

@@ -93,7 +93,12 @@ function parseArgs(argv, { valueFlags = new Set(), boolFlags = new Set() } = {})
             throw new CliError(`Missing value for "--${name}" (got option "${nextToken}")`, EXIT.USAGE_ERROR);
           }
           val = argv[++i];
-        } else if (val === '' && name !== 'instruction') {
+        }
+        const allowEmpty = name === 'instruction' && inlineVal !== null;
+        if (val === '' && !allowEmpty) {
+          throw new CliError(`Missing value for "--${name}"`, EXIT.USAGE_ERROR);
+        }
+        if (name !== 'instruction' && val.trim() === '') {
           throw new CliError(`Missing value for "--${name}"`, EXIT.USAGE_ERROR);
         }
         if (name === 'lock') {
@@ -399,11 +404,15 @@ function cmdApply(argv) {
 
   const draftTarget = positionals[0];
   const patchesTarget = flags.patches;
+  const hasOutFlag = Object.prototype.hasOwnProperty.call(flags, 'out');
+  if (hasOutFlag && (typeof flags.out !== 'string' || flags.out.trim() === '')) {
+    throw new CliError('Flag "--out" requires a non-empty output file path', EXIT.USAGE_ERROR);
+  }
 
   if (draftTarget === '-' && patchesTarget === '-') {
     throw new CliError('Cannot read both <draft.md> and --patches from stdin ("-") simultaneously', EXIT.USAGE_ERROR);
   }
-  if (flags.write && !flags['dry-run'] && draftTarget === '-' && !flags.out) {
+  if (flags.write && !flags['dry-run'] && draftTarget === '-' && !hasOutFlag) {
     throw new CliError('Cannot use --write in-place when document input is stdin ("-"); specify --out <file> or --dry-run', EXIT.USAGE_ERROR);
   }
 
@@ -444,7 +453,7 @@ function cmdApply(argv) {
   });
 
   const isDryRun = Boolean(flags['dry-run']);
-  const shouldWrite = Boolean(flags.write || flags.out) && !isDryRun;
+  const shouldWrite = Boolean(flags.write || hasOutFlag) && !isDryRun;
   const shouldShowDiff = Boolean(flags.diff || isDryRun);
   const diffLabel = draftTarget === '-' ? 'stdin.md' : path.basename(draftTarget);
 
@@ -479,7 +488,14 @@ function cmdApply(argv) {
 
   let writtenPath = null;
   if (shouldWrite) {
-    writtenPath = flags.out || draftTarget;
+    if (hasOutFlag) {
+      if (typeof flags.out !== 'string' || flags.out.trim() === '') {
+        throw new CliError('Flag "--out" requires a non-empty output file path', EXIT.USAGE_ERROR);
+      }
+      writtenPath = flags.out;
+    } else {
+      writtenPath = draftTarget;
+    }
     writeOutputFile(writtenPath, result.markdown);
   }
 
