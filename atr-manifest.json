@@ -1,0 +1,10 @@
+{
+  "atr_manifest_version": "1.0",
+  "package": "agnes-beat-patcher",
+  "version": "1.0.0",
+  "tools": [
+    { "name": "patch.parse_graph", "entrypoint": "bin/agnes-patch.cjs", "args": ["graph", "<draft.md>"], "deterministic": true, "token_cost": 0 },
+    { "name": "patch.blast_radius", "entrypoint": "bin/agnes-patch.cjs", "args": ["blast", "<draft.md>", "<FACT-02,ASSET-01>"], "deterministic": true, "token_cost": 0 },
+    { "name": "patch.extract_slice", "entrypoint": "bin/agnes-patch.cjs", "args": ["slice", "<draft.md>", "<BEAT-02>"], "deterministic": true, "token_cost": 0 }
+  ]
+}

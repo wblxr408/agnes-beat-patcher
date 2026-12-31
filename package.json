@@ -1,0 +1,17 @@
+{
+  "name": "agnes-beat-patcher",
+  "version": "1.0.0",
+  "description": "Addressable Beat AST, claim/asset blast-radius DAG, minimal-context slice extractor, and CAS optimistic-lock incremental patch engine",
+  "main": "src/index.cjs",
+  "bin": {
+    "agnes-patch": "bin/agnes-patch.cjs"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.cjs",
+    "bench": "node tests/benchmark.cjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "MIT"
+}
