@@ -1,39 +1,56 @@
 'use strict';
 
+function addEdge(map, from, to) {
+  let set = map.get(from);
+  if (!set) {
+    set = new Set();
+    map.set(from, set);
+  }
+  set.add(to);
+}
+
 /**
  * Deterministic Blast-Radius Analyzer:
- * Builds bidirectional adjacency indexes (anchorToNodes, demoToAssets, assetToDemos),
- * executes deterministic BFS with a visited Set for order-independent multi-hop propagation,
- * and accumulates per-node impact triggers in Sets.
+ * Builds adjacency indexes from `graph.reverseDeps`, legacy `demoToAssets`, and generic `relationMap`
+ * (e.g., `REQ-01 -> API-02 -> KPI-01` or `TEST-03`), executes deterministic BFS with a visited Set
+ * for order-independent multi-hop propagation across ANY anchor namespace, and accumulates per-node
+ * impact triggers without duplicates.
  */
-function computeBlastRadius(graph, changedRefs = [], { demoToAssets = {}, alwaysCheckHeaderOnHeroAsset = true } = {}) {
-  // Build bidirectional adjacency indexes
+function computeBlastRadius(graph, changedRefs = [], {
+  demoToAssets = {},
+  relationMap = {},
+  directed = false,
+  alwaysCheckHeaderOnHeroAsset = true,
+  heroAnchorPrefixes = null,
+  heroAnchorIds = null
+} = {}) {
   const anchorToNodes = new Map();
   for (const [refId, nodeIds] of Object.entries(graph.reverseDeps || {})) {
     anchorToNodes.set(refId, Array.isArray(nodeIds) ? nodeIds : [...nodeIds]);
   }
 
-  const demoToAssetsIndex = new Map();
-  const assetToDemosIndex = new Map();
+  // Unified adjacency graph combining demoToAssets (always bidirectional) and generic relationMap
+  const adjacency = new Map();
+
   for (const [demoId, rawAssets] of Object.entries(demoToAssets || {})) {
-    const assets = Array.isArray(rawAssets) ? rawAssets : [];
-    let assetSet = demoToAssetsIndex.get(demoId);
-    if (!assetSet) {
-      assetSet = new Set();
-      demoToAssetsIndex.set(demoId, assetSet);
-    }
+    const assets = Array.isArray(rawAssets) ? rawAssets : (rawAssets ? [rawAssets] : []);
     for (const assetId of assets) {
-      assetSet.add(assetId);
-      let demoSet = assetToDemosIndex.get(assetId);
-      if (!demoSet) {
-        demoSet = new Set();
-        assetToDemosIndex.set(assetId, demoSet);
-      }
-      demoSet.add(demoId);
+      addEdge(adjacency, demoId, assetId);
+      addEdge(adjacency, assetId, demoId);
     }
   }
 
-  // Deterministic BFS over demo <-> asset bipartite graph (order-independent)
+  for (const [sourceRef, rawTargets] of Object.entries(relationMap || {})) {
+    const targets = Array.isArray(rawTargets) ? rawTargets : (rawTargets ? [rawTargets] : []);
+    for (const targetRef of targets) {
+      addEdge(adjacency, sourceRef, targetRef);
+      if (!directed) {
+        addEdge(adjacency, targetRef, sourceRef);
+      }
+    }
+  }
+
+  // Deterministic BFS across all anchor namespaces (order-independent)
   const visited = new Set();
   const queue = [];
   const initialSeeds = [...new Set(changedRefs)].sort();
@@ -45,16 +62,9 @@ function computeBlastRadius(graph, changedRefs = [], { demoToAssets = {}, always
   let head = 0;
   while (head < queue.length) {
     const current = queue[head++];
-    const neighbors = [];
-    const linkedAssets = demoToAssetsIndex.get(current);
-    if (linkedAssets) {
-      for (const a of linkedAssets) neighbors.push(a);
-    }
-    const linkedDemos = assetToDemosIndex.get(current);
-    if (linkedDemos) {
-      for (const d of linkedDemos) neighbors.push(d);
-    }
-    neighbors.sort();
+    const linked = adjacency.get(current);
+    if (!linked || linked.size === 0) continue;
+    const neighbors = [...linked].sort();
     for (const next of neighbors) {
       if (!visited.has(next)) {
         visited.add(next);
@@ -81,10 +91,24 @@ function computeBlastRadius(graph, changedRefs = [], { demoToAssets = {}, always
     for (const nid of hitNodes) addImpact(nid, ref);
   }
 
-  // If a hero ASSET or core FACT changed, flag COVER and TITLEs for consistency check (preventing 图文打架)
+  // Profile-aware hero/core anchor header consistency check (prevents 图文打架 / title-spec drift)
+  const activeHeroPrefixes = Array.isArray(heroAnchorPrefixes)
+    ? heroAnchorPrefixes
+    : (graph.profile && Array.isArray(graph.profile.heroAnchorPrefixes) ? graph.profile.heroAnchorPrefixes : ['ASSET']);
+  const activeHeroIds = new Set(
+    Array.isArray(heroAnchorIds)
+      ? heroAnchorIds
+      : (graph.profile && Array.isArray(graph.profile.heroAnchorIds) ? graph.profile.heroAnchorIds : ['FACT-01', 'FACT-02'])
+  );
+  const headerKinds = new Set(
+    graph.profile && Array.isArray(graph.profile.headerNodeKinds)
+      ? graph.profile.headerNodeKinds
+      : ['title', 'cover']
+  );
+
   let touchesVisualOrCore = false;
   for (const r of visited) {
-    if (r.startsWith('ASSET-') || r === 'FACT-01' || r === 'FACT-02') {
+    if (activeHeroIds.has(r) || activeHeroPrefixes.some((p) => r.startsWith(`${p}-`))) {
       touchesVisualOrCore = true;
       break;
     }
@@ -92,7 +116,7 @@ function computeBlastRadius(graph, changedRefs = [], { demoToAssets = {}, always
 
   if (alwaysCheckHeaderOnHeroAsset && touchesVisualOrCore) {
     for (const n of graph.nodes) {
-      if (n.kind === 'title' || n.kind === 'cover') addImpact(n.nodeId, 'HEADER_CONSISTENCY_CHECK');
+      if (headerKinds.has(n.kind)) addImpact(n.nodeId, 'HEADER_CONSISTENCY_CHECK');
     }
   }
 

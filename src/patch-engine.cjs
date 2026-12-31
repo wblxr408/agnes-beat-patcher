@@ -6,12 +6,16 @@ const {
   revHash,
   matchFenceOpen,
   isFenceClose,
-  extractExplicitBeatId
+  extractExplicitNodeId,
+  isSectionNodeKind,
+  CALLOUT_OPEN_RE,
+  CALLOUT_CLOSE_RE
 } = require('./beat-graph.cjs');
 
 const INVISIBLE_FORMAT_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u2069\u00AD\uFEFF]/g;
 const LINE_BREAK_RE = /[\r\n\u2028\u2029]/;
-const STRUCTURAL_HEADING_RE = /^[ ]{0,3}(?:#{2,3}(?:[ \t]|$)|##\s*(?:候选标题|封面文案|正文|自检))/;
+const WECHAT_STRUCTURAL_HEADING_RE = /^[ ]{0,3}(?:#{2,3}(?:[ \t]|$)|##\s*(?:候选标题|封面文案|正文|自检))/;
+const GENERIC_STRUCTURAL_HEADING_RE = /^[ ]{0,3}#{1,4}(?:[ \t]|$)/;
 
 /**
  * Normalizes text for policy / forbidden-phrase checking:
@@ -30,13 +34,28 @@ function stripBoundaryBlankLines(text) {
     .replace(/(?:\n[ \t]*)+$/, '');
 }
 
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchesPolicyPhrase(normalizedText, entry, caseInsensitive = false) {
+  const haystack = caseInsensitive ? normalizedText.toLowerCase() : normalizedText;
+  const needle = caseInsensitive ? entry.normalized.toLowerCase() : entry.normalized;
+  if (!needle) return false;
+  if (/^[a-z0-9_-]+$/i.test(needle)) {
+    const re = new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(needle)}(?![A-Za-z0-9_])`, caseInsensitive ? 'i' : '');
+    return re.test(normalizedText);
+  }
+  return haystack.includes(needle);
+}
+
 /**
  * Checks patch content for structural boundary violations:
- * - Unfenced/unescaped H2/H3 structural headings at line start
- * - Unclosed fenced code blocks that would swallow subsequent headings
+ * - Unfenced/unescaped structural headings at line start (profile-aware)
+ * - Unclosed fenced code blocks (and unclosed Feishu callout blocks when active)
  * - YAML frontmatter delimiter at byte 0 of the document
  */
-function findStructuralBoundaryViolation(content, node) {
+function findStructuralBoundaryViolation(content, node, profile) {
   const normalized = String(content ?? '').replace(/\r\n/g, '\n');
 
   if (node.kind === 'title') {
@@ -58,7 +77,12 @@ function findStructuralBoundaryViolation(content, node) {
     };
   }
 
+  const isWechat = !profile || profile.parserMode === 'wechat-draft';
+  const headingRe = isWechat ? WECHAT_STRUCTURAL_HEADING_RE : GENERIC_STRUCTURAL_HEADING_RE;
+  const checkCallouts = Boolean(profile && profile.calloutBlocks);
+
   let fence = null;
+  let inCallout = false;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (fence) {
@@ -70,11 +94,23 @@ function findStructuralBoundaryViolation(content, node) {
       fence = opened;
       continue;
     }
-    if (STRUCTURAL_HEADING_RE.test(line)) {
+    if (checkCallouts) {
+      if (inCallout) {
+        if (CALLOUT_CLOSE_RE.test(line)) inCallout = false;
+        continue;
+      }
+      if (CALLOUT_OPEN_RE.test(line)) {
+        inCallout = true;
+        continue;
+      }
+    }
+    if (headingRe.test(line)) {
       return {
         reason: 'STRUCTURAL_HEADING_INJECTION',
         line: i + 1,
-        detail: `节点 ${node.nodeId} 新内容第 ${i + 1} 行包含未转义/未围栏的结构级标题（H2/H3），禁止通过正文注入新节点边界`
+        detail: isWechat
+          ? `节点 ${node.nodeId} 新内容第 ${i + 1} 行包含未转义/未围栏的结构级标题（H2/H3），禁止通过正文注入新节点边界`
+          : `节点 ${node.nodeId} 新内容第 ${i + 1} 行包含未转义/未围栏的结构级标题（H1-H4），禁止通过正文注入新节点边界`
       };
     }
   }
@@ -86,7 +122,86 @@ function findStructuralBoundaryViolation(content, node) {
     };
   }
 
+  if (inCallout) {
+    return {
+      reason: 'UNCLOSED_CALLOUT_BLOCK',
+      detail: `节点 ${node.nodeId} 新内容包含未闭合的 Callout 区块（:::），可能破坏后续节点边界`
+    };
+  }
+
   return null;
+}
+
+/**
+ * Checks mobile rhythm constraints (e.g., Xiaohongshu concise paragraph & title pacing).
+ */
+function evaluateRhythmConstraints(text, node, profile, { strictRhythm = false, enforceRhythm = true } = {}) {
+  if (!enforceRhythm || !profile || !profile.rhythm) {
+    return { violation: null, warnings: [] };
+  }
+  const rhythm = profile.rhythm;
+  const warnings = [];
+  const normalized = normalizeForPolicyCheck(text).replace(/\r\n/g, '\n');
+
+  if (node.kind === 'title' && rhythm.maxTitleChars) {
+    const cleanLen = normalized.replace(/\[[A-Z]+-[A-Za-z0-9_-]+\]/g, '').trim().length;
+    if (cleanLen > rhythm.maxTitleChars) {
+      const detail = `标题节点 ${node.nodeId} 长度 ${cleanLen} 字超过移动端建议上限 ${rhythm.maxTitleChars} 字`;
+      if (strictRhythm) {
+        return { violation: { field: 'newContent', detail }, warnings };
+      }
+      warnings.push({
+        nodeId: node.nodeId,
+        code: 'POLICY_WARNING_RHYTHM',
+        field: 'newContent',
+        detail
+      });
+    }
+    return { violation: null, warnings };
+  }
+
+  if (isSectionNodeKind(node.kind)) {
+    const lines = normalized.split('\n');
+    let fence = null;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (fence) {
+        if (isFenceClose(line, fence)) fence = null;
+        continue;
+      }
+      const opened = matchFenceOpen(line);
+      if (opened) {
+        fence = opened;
+        continue;
+      }
+      const visibleLen = line.replace(/\[[A-Z]+-[A-Za-z0-9_-]+\]/g, '').trim().length;
+      if (rhythm.hardMaxParagraphChars && visibleLen > rhythm.hardMaxParagraphChars) {
+        return {
+          violation: {
+            field: 'newContent',
+            line: i + 1,
+            detail: `节点 ${node.nodeId} 第 ${i + 1} 段长度 ${visibleLen} 字超过移动端单段硬上限 ${rhythm.hardMaxParagraphChars} 字，请分段以保证阅读节奏`
+          },
+          warnings
+        };
+      }
+      if (rhythm.warnParagraphChars && visibleLen > rhythm.warnParagraphChars) {
+        const detail = `节点 ${node.nodeId} 第 ${i + 1} 段长度 ${visibleLen} 字超过移动端建议单段长度 ${rhythm.warnParagraphChars} 字`;
+        if (strictRhythm) {
+          return { violation: { field: 'newContent', line: i + 1, detail }, warnings };
+        }
+        warnings.push({
+          nodeId: node.nodeId,
+          code: 'POLICY_WARNING_RHYTHM',
+          field: 'newContent',
+          line: i + 1,
+          detail
+        });
+      }
+    }
+  }
+
+  return { violation: null, warnings };
 }
 
 /**
@@ -179,24 +294,63 @@ function verifyPostPatchInvariants(beforeSnapshot, nextGraph, patchedSet, expect
   return violations;
 }
 
+function recordFeedbackIfProvided(feedbackTracker, result, patches) {
+  if (!feedbackTracker || typeof feedbackTracker.recordPatchResult !== 'function') return;
+  if (result.ok) {
+    for (const item of result.applied || []) {
+      feedbackTracker.recordPatchResult(item.nodeId, result);
+    }
+  } else {
+    const failedIds = new Set();
+    for (const r of result.rejected || []) {
+      if (r && r.nodeId) failedIds.add(r.nodeId);
+    }
+    if (failedIds.size === 0 && Array.isArray(patches)) {
+      for (const p of patches) {
+        if (p && p.nodeId) failedIds.add(p.nodeId);
+      }
+    }
+    for (const nid of failedIds) {
+      feedbackTracker.recordPatchResult(nid, result);
+    }
+  }
+}
+
 /**
- * Atomic CAS Optimistic-Concurrency Beat Patcher with Human-Lock Guard (A2AB-06),
- * structural boundary protection, normalized policy audit, and post-patch invariant rollback.
+ * Atomic CAS Optimistic-Concurrency Beat/Section Patcher with Human-Lock Guard (A2AB-06),
+ * profile-aware structural boundary protection, normalized policy & rhythm audit,
+ * optional PatchFeedbackTracker updates, and post-patch invariant rollback.
  */
 function applyBeatPatches(markdown, patches = [], {
   lockedNodeIds = [],
-  bannedPhrases = ['颠覆性突破', '全面领先', '行业第一', '只需一句话直出'],
+  profile = 'auto',
+  anchorPrefixes = null,
+  autoLockApprovedSections = true,
+  lockAcceptanceSections = false,
+  bannedPhrases = undefined,
+  warningPhrases = undefined,
+  strictWarnings = false,
+  strictRhythm = false,
+  enforceRhythm = true,
   validRefIds = null,
-  allowUnlockOverride = false
+  allowUnlockOverride = false,
+  feedbackTracker = null
 } = {}) {
   let graph;
   try {
-    graph = parseBeatGraph(markdown, { lockedNodeIds });
+    graph = parseBeatGraph(markdown, {
+      lockedNodeIds,
+      profile,
+      anchorPrefixes,
+      autoLockApprovedSections,
+      lockAcceptanceSections
+    });
   } catch (err) {
     if (err && err.code === 'DUPLICATE_EXPLICIT_ID') {
-      return {
+      const failRes = {
         ok: false,
         docRev: null,
+        profileId: null,
         applied: [],
         rejected: [{
           nodeId: err.nodeId || null,
@@ -204,12 +358,16 @@ function applyBeatPatches(markdown, patches = [], {
           lines: err.lines || [],
           detail: err.message
         }],
+        warnings: [],
         markdown
       };
+      recordFeedbackIfProvided(feedbackTracker, failRes, patches);
+      return failRes;
     }
     throw err;
   }
 
+  const activeProfile = graph.profile;
   const beforeDocRev = graph.docRev;
   const beforeSnapshot = graph.nodes.map((n) => ({
     nodeId: n.nodeId,
@@ -225,17 +383,34 @@ function applyBeatPatches(markdown, patches = [], {
       ok: true,
       beforeDocRev,
       docRev: beforeDocRev,
+      profileId: graph.profileId,
       applied: [],
       rejected: [],
+      warnings: [],
       markdown: renderBeatGraph(graph)
     };
   }
 
-  const normalizedBans = (bannedPhrases || [])
+  const effectiveBannedPhrases = bannedPhrases !== undefined
+    ? bannedPhrases
+    : (activeProfile && Array.isArray(activeProfile.bannedPhrases) ? activeProfile.bannedPhrases : []);
+  const effectiveWarningPhrases = warningPhrases !== undefined
+    ? warningPhrases
+    : (activeProfile && Array.isArray(activeProfile.warningPhrases) ? activeProfile.warningPhrases : []);
+  const warningCaseInsensitive = Boolean(activeProfile && activeProfile.warningCaseInsensitive);
+
+  const normalizedBans = (effectiveBannedPhrases || [])
+    .map((phrase) => ({ raw: phrase, normalized: normalizeForPolicyCheck(phrase) }))
+    .filter((entry) => entry.normalized.length > 0);
+  const normalizedWarnings = (effectiveWarningPhrases || [])
     .map((phrase) => ({ raw: phrase, normalized: normalizeForPolicyCheck(phrase) }))
     .filter((entry) => entry.normalized.length > 0);
 
+  const anchorOpts = { anchorPrefixes: graph.anchorPrefixes };
+  const explicitIdPrefixes = activeProfile ? activeProfile.explicitIdPrefixes : ['BEAT'];
+
   const rejected = [];
+  const warnings = [];
   const prepared = [];
   const seenTargets = new Set();
 
@@ -256,7 +431,7 @@ function applyBeatPatches(markdown, patches = [], {
     }
     seenTargets.add(p.nodeId);
 
-    // A2AB-06: Human lock protection (prevents late/stale agent from overwriting human-approved title/paragraph)
+    // A2AB-06: Human lock protection (prevents late/stale agent from overwriting human-approved content)
     if (node.humanLocked && !allowUnlockOverride) {
       rejected.push({ nodeId: p.nodeId, code: 'HUMAN_LOCKED', detail: `节点 ${p.nodeId} 已被人工锁定，禁止 Agent 覆盖` });
       continue;
@@ -288,7 +463,10 @@ function applyBeatPatches(markdown, patches = [], {
       }
     }
 
-    // Validate newHeading when provided (newlines, explicit ID stability, and forbidden phrases)
+    const isSecNode = isSectionNodeKind(node.kind);
+    const patchWarnings = [];
+
+    // Validate newHeading when provided (newlines, explicit ID stability, forbidden/warning phrases)
     let nextHeading = node.heading;
     const hasNewHeading = p.newHeading !== undefined && p.newHeading !== null;
     if (hasNewHeading) {
@@ -304,7 +482,7 @@ function applyBeatPatches(markdown, patches = [], {
       }
 
       const trimmedHeading = rawHeading.trim();
-      if (node.kind === 'beat' && !normalizeForPolicyCheck(trimmedHeading).trim()) {
+      if (isSecNode && !normalizeForPolicyCheck(trimmedHeading).trim()) {
         rejected.push({
           nodeId: p.nodeId,
           code: 'EMPTY_HEADING',
@@ -314,9 +492,9 @@ function applyBeatPatches(markdown, patches = [], {
         continue;
       }
 
-      if (node.kind === 'beat') {
-        const oldExplicit = extractExplicitBeatId(node.heading);
-        const newExplicit = extractExplicitBeatId(trimmedHeading);
+      if (isSecNode) {
+        const oldExplicit = extractExplicitNodeId(node.heading, explicitIdPrefixes);
+        const newExplicit = extractExplicitNodeId(trimmedHeading, explicitIdPrefixes);
         if (newExplicit && newExplicit !== node.nodeId) {
           rejected.push({
             nodeId: p.nodeId,
@@ -350,12 +528,32 @@ function applyBeatPatches(markdown, patches = [], {
         });
         continue;
       }
+
+      let headingAmbiguityRejected = false;
+      for (const w of normalizedWarnings) {
+        if (matchesPolicyPhrase(normHeading, w, warningCaseInsensitive)) {
+          const entry = {
+            nodeId: p.nodeId,
+            code: strictWarnings ? 'POLICY_AMBIGUITY_REJECTED' : 'POLICY_WARNING_AMBIGUITY',
+            field: 'newHeading',
+            phrase: w.raw,
+            detail: `字段 newHeading 命中模糊表达「${w.raw}」，建议替换为明确口径或时间节点`
+          };
+          if (strictWarnings) {
+            rejected.push(entry);
+            headingAmbiguityRejected = true;
+            break;
+          }
+          patchWarnings.push(entry);
+        }
+      }
+      if (headingAmbiguityRejected) continue;
     }
 
-    // Validate newContent (supports heading-only beat patch when newContent is explicitly omitted)
-    const isHeadingOnlyBeatPatch = p.newContent === undefined && hasNewHeading && node.kind === 'beat';
+    // Validate newContent (supports heading-only section patch when newContent is explicitly omitted)
+    const isHeadingOnlySectionPatch = p.newContent === undefined && hasNewHeading && isSecNode;
     let nextText;
-    if (isHeadingOnlyBeatPatch) {
+    if (isHeadingOnlySectionPatch) {
       nextText = node.content;
     } else {
       const rawNewContent = String(p.newContent ?? '');
@@ -373,7 +571,7 @@ function applyBeatPatches(markdown, patches = [], {
         continue;
       }
 
-      const boundaryViolation = findStructuralBoundaryViolation(nextText, node);
+      const boundaryViolation = findStructuralBoundaryViolation(nextText, node, activeProfile);
       if (boundaryViolation) {
         rejected.push({
           nodeId: p.nodeId,
@@ -398,10 +596,46 @@ function applyBeatPatches(markdown, patches = [], {
         });
         continue;
       }
+
+      let contentAmbiguityRejected = false;
+      for (const w of normalizedWarnings) {
+        if (matchesPolicyPhrase(normContent, w, warningCaseInsensitive)) {
+          const entry = {
+            nodeId: p.nodeId,
+            code: strictWarnings ? 'POLICY_AMBIGUITY_REJECTED' : 'POLICY_WARNING_AMBIGUITY',
+            field: 'newContent',
+            phrase: w.raw,
+            detail: `字段 newContent 命中模糊表达「${w.raw}」，建议替换为明确口径、量化指标或责任人`
+          };
+          if (strictWarnings) {
+            rejected.push(entry);
+            contentAmbiguityRejected = true;
+            break;
+          }
+          patchWarnings.push(entry);
+        }
+      }
+      if (contentAmbiguityRejected) continue;
+
+      const rhythmEval = evaluateRhythmConstraints(nextText, node, activeProfile, {
+        strictRhythm,
+        enforceRhythm
+      });
+      if (rhythmEval.violation) {
+        rejected.push({
+          nodeId: p.nodeId,
+          code: 'DELTA_RHYTHM_VIOLATION',
+          field: rhythmEval.violation.field,
+          ...(rhythmEval.violation.line ? { line: rhythmEval.violation.line } : {}),
+          detail: rhythmEval.violation.detail
+        });
+        continue;
+      }
+      for (const rw of rhythmEval.warnings) patchWarnings.push(rw);
     }
 
     if (validRefIds) {
-      const anchors = extractAnchors(`${nextHeading || ''}\n${nextText}`);
+      const anchors = extractAnchors(`${nextHeading || ''}\n${nextText}`, anchorOpts);
       const orphan = anchors.all.find((id) => !validRefIds.has(id));
       if (orphan) {
         rejected.push({
@@ -413,6 +647,8 @@ function applyBeatPatches(markdown, patches = [], {
       }
     }
 
+    for (const pw of patchWarnings) warnings.push(pw);
+
     prepared.push({
       node,
       nextHeading,
@@ -421,13 +657,17 @@ function applyBeatPatches(markdown, patches = [], {
   }
 
   if (rejected.length > 0) {
-    return {
+    const failRes = {
       ok: false,
       docRev: beforeDocRev,
+      profileId: graph.profileId,
       applied: [],
       rejected,
+      warnings: [],
       markdown
     };
+    recordFeedbackIfProvided(feedbackTracker, failRes, patches);
+    return failRes;
   }
 
   // Commit all validated patches cleanly
@@ -436,24 +676,32 @@ function applyBeatPatches(markdown, patches = [], {
   for (const item of prepared) {
     const { node, nextHeading, nextText } = item;
     const beforeRev = node.nodeRev;
-    if (node.kind === 'beat') node.heading = nextHeading;
+    const isSecNode = isSectionNodeKind(node.kind);
+    if (isSecNode) node.heading = nextHeading;
     node.content = nextText;
-    node.anchors = extractAnchors(`${node.heading || ''}\n${node.content}`);
-    node.nodeRev = revHash(node.kind === 'beat' ? `${node.heading}\n${node.content}` : node.content);
+    node.anchors = extractAnchors(`${node.heading || ''}\n${node.content}`, anchorOpts);
+    node.nodeRev = revHash(isSecNode ? `${node.heading}\n${node.content}` : node.content);
     applied.push({ nodeId: node.nodeId, beforeRev, afterRev: node.nodeRev });
     expectedAfterRevs.set(node.nodeId, node.nodeRev);
   }
 
   const nextMarkdown = renderBeatGraph(graph);
 
-  // Post-patch atomic re-parse and invariant verification (rollback on ANY violation)
+  // Post-patch atomic re-parse (pinned to resolved profileId) and invariant verification
   let nextGraph;
   try {
-    nextGraph = parseBeatGraph(nextMarkdown, { lockedNodeIds });
+    nextGraph = parseBeatGraph(nextMarkdown, {
+      lockedNodeIds,
+      profile: graph.profileId,
+      anchorPrefixes: graph.anchorPrefixes,
+      autoLockApprovedSections,
+      lockAcceptanceSections
+    });
   } catch (err) {
-    return {
+    const failRes = {
       ok: false,
       docRev: beforeDocRev,
+      profileId: graph.profileId,
       applied: [],
       rejected: [{
         nodeId: err?.nodeId || null,
@@ -461,8 +709,11 @@ function applyBeatPatches(markdown, patches = [], {
         ...(err?.lines ? { lines: err.lines } : {}),
         detail: `补丁后文档重解析失败，已原子回滚：${err.message}`
       }],
+      warnings: [],
       markdown
     };
+    recordFeedbackIfProvided(feedbackTracker, failRes, patches);
+    return failRes;
   }
 
   const invariantViolations = verifyPostPatchInvariants(
@@ -474,23 +725,31 @@ function applyBeatPatches(markdown, patches = [], {
   );
 
   if (invariantViolations.length > 0) {
-    return {
+    const failRes = {
       ok: false,
       docRev: beforeDocRev,
+      profileId: graph.profileId,
       applied: [],
       rejected: invariantViolations,
+      warnings: [],
       markdown
     };
+    recordFeedbackIfProvided(feedbackTracker, failRes, patches);
+    return failRes;
   }
 
-  return {
+  const okRes = {
     ok: true,
     beforeDocRev,
     docRev: nextGraph.docRev,
+    profileId: graph.profileId,
     applied,
     rejected: [],
+    warnings,
     markdown: nextMarkdown
   };
+  recordFeedbackIfProvided(feedbackTracker, okRes, patches);
+  return okRes;
 }
 
 module.exports = { applyBeatPatches, normalizeForPolicyCheck };

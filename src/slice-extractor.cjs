@@ -1,7 +1,22 @@
 'use strict';
+const { isSectionNodeKind } = require('./beat-graph.cjs');
 
 const graphSliceIndexCache = new WeakMap();
 const writerPacketIndexCache = new WeakMap();
+
+const CONFLICT_CODES = new Set(['CAS_CONFLICT', 'CAS_MISSING_REV']);
+const POLICY_CODES = new Set([
+  'DELTA_FORBIDDEN_PHRASE',
+  'DELTA_ORPHAN_ANCHOR',
+  'STRUCTURAL_BOUNDARY_VIOLATION',
+  'POST_PATCH_INVARIANT_VIOLATION',
+  'LOCKED_NODE_INTEGRITY_VIOLATION',
+  'DELTA_RHYTHM_VIOLATION',
+  'POLICY_AMBIGUITY_REJECTED',
+  'HUMAN_LOCKED',
+  'EMPTY_PATCH',
+  'EMPTY_HEADING'
+]);
 
 function firstSentence(text) {
   const clean = String(text || '').replace(/\n+/g, ' ').trim();
@@ -13,6 +28,212 @@ function lastSentence(text) {
   const clean = String(text || '').replace(/\n+/g, ' ').trim();
   const parts = clean.split(/(?<=[。！？.!?])\s*/).filter(Boolean);
   return parts.length ? parts[parts.length - 1] : clean.slice(-90);
+}
+
+function splitSentences(text) {
+  const clean = String(text || '').replace(/\n+/g, ' ').trim();
+  if (!clean) return [];
+  const parts = clean.split(/(?<=[。！？.!?])\s*/).filter(Boolean);
+  return parts.length ? parts : [clean];
+}
+
+function joinSentences(parts) {
+  let out = '';
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (i > 0) {
+      const prev = parts[i - 1];
+      out += /[。！？]$/.test(prev) ? '' : ' ';
+    }
+    out += part;
+  }
+  return out;
+}
+
+function formatGuidanceLine(rej) {
+  const code = rej.code || 'PATCH_REJECTED';
+  const detail = rej.detail ? String(rej.detail) : code;
+  if (code === 'CAS_CONFLICT') {
+    return `[${code}] ${detail}（请使用最新 expectedNodeRev 并参考扩展后的相邻上下文重新生成补丁）`;
+  }
+  if (code === 'DELTA_FORBIDDEN_PHRASE') {
+    const phraseHint = rej.phrase ? `，移除禁用词「${rej.phrase}」` : '';
+    return `[${code}] ${detail}（请改写为客观克制表达${phraseHint}）`;
+  }
+  if (code === 'STRUCTURAL_BOUNDARY_VIOLATION') {
+    return `[${code}] ${detail}（请勿在正文中引入未围栏的结构标题或未闭合代码块）`;
+  }
+  if (code === 'DELTA_ORPHAN_ANCHOR') {
+    return `[${code}] ${detail}（请仅引用已登记的合法锚点）`;
+  }
+  if (code === 'DELTA_RHYTHM_VIOLATION') {
+    return `[${code}] ${detail}（请拆分为更短的移动端段落）`;
+  }
+  return `[${code}] ${detail}`;
+}
+
+/**
+ * Runtime adaptive context controller:
+ * Tracks per-node CAS conflict and policy rejection history; expands neighbor bridge context
+ * (1 -> up to 3 sentences) and attaches recent rejection guidance on failures, then smoothly
+ * shrinks bridge context back down to minimal 1 sentence once patches succeed cleanly.
+ */
+class PatchFeedbackTracker {
+  constructor({
+    minBridgeSentences = 1,
+    maxBridgeSentences = 3,
+    maxGuidanceItems = 5,
+    decayStepOnSuccess = 1
+  } = {}) {
+    this.minBridgeSentences = Math.max(1, Math.floor(minBridgeSentences));
+    this.maxBridgeSentences = Math.max(this.minBridgeSentences, Math.floor(maxBridgeSentences));
+    this.maxGuidanceItems = Math.max(1, Math.floor(maxGuidanceItems));
+    this.decayStepOnSuccess = Math.max(1, Math.floor(decayStepOnSuccess));
+    this._nodes = new Map();
+  }
+
+  _ensure(nodeId) {
+    let state = this._nodes.get(nodeId);
+    if (!state) {
+      state = {
+        nodeId,
+        bridgeSentences: this.minBridgeSentences,
+        consecutiveFailures: 0,
+        consecutiveSuccesses: 0,
+        totalFailures: 0,
+        totalSuccesses: 0,
+        conflictCount: 0,
+        policyRejectionCount: 0,
+        recentRejections: [],
+        lastOutcome: null,
+        lastUpdatedAt: null
+      };
+      this._nodes.set(nodeId, state);
+    }
+    return state;
+  }
+
+  /**
+   * Records a patch outcome for `nodeId`.
+   * Accepts either a full `applyBeatPatches()` result object or a single `{ ok, code, detail }` object.
+   */
+  recordPatchResult(nodeId, result) {
+    if (!nodeId) throw new Error('recordPatchResult requires a non-empty nodeId');
+    const state = this._ensure(nodeId);
+    const now = Date.now();
+
+    const isSuccess = Boolean(
+      result &&
+      result.ok === true &&
+      (!Array.isArray(result.rejected) || result.rejected.length === 0)
+    );
+
+    if (isSuccess) {
+      state.consecutiveSuccesses += 1;
+      state.consecutiveFailures = 0;
+      state.totalSuccesses += 1;
+      state.bridgeSentences = Math.max(
+        this.minBridgeSentences,
+        state.bridgeSentences - this.decayStepOnSuccess
+      );
+      state.recentRejections = [];
+      state.lastOutcome = 'success';
+      state.lastUpdatedAt = now;
+      return this.getSliceConfig(nodeId);
+    }
+
+    // Collect relevant rejections for this node
+    let nodeRejections = [];
+    if (result && Array.isArray(result.rejected) && result.rejected.length > 0) {
+      const matched = result.rejected.filter((r) => r && r.nodeId === nodeId);
+      nodeRejections = matched.length > 0 ? matched : result.rejected.filter(Boolean);
+    } else if (result && typeof result === 'object' && (result.code || result.detail)) {
+      nodeRejections = [result];
+    } else {
+      nodeRejections = [{ nodeId, code: 'PATCH_REJECTED', detail: '补丁应用失败' }];
+    }
+
+    state.consecutiveFailures += 1;
+    state.consecutiveSuccesses = 0;
+    state.totalFailures += 1;
+    state.bridgeSentences = Math.min(this.maxBridgeSentences, state.bridgeSentences + 1);
+    state.lastOutcome = 'failure';
+    state.lastUpdatedAt = now;
+
+    for (const rej of nodeRejections) {
+      const code = rej.code || 'PATCH_REJECTED';
+      if (CONFLICT_CODES.has(code)) state.conflictCount += 1;
+      if (POLICY_CODES.has(code)) state.policyRejectionCount += 1;
+
+      state.recentRejections.push({
+        code,
+        detail: rej.detail || code,
+        ...(rej.field ? { field: rej.field } : {}),
+        ...(rej.phrase ? { phrase: rej.phrase } : {}),
+        ...(rej.currentNodeRev ? { currentNodeRev: rej.currentNodeRev } : {}),
+        guidance: formatGuidanceLine(rej),
+        timestamp: now
+      });
+    }
+
+    if (state.recentRejections.length > this.maxGuidanceItems) {
+      state.recentRejections = state.recentRejections.slice(-this.maxGuidanceItems);
+    }
+
+    return this.getSliceConfig(nodeId);
+  }
+
+  getSliceConfig(nodeId) {
+    const state = this._nodes.get(nodeId);
+    if (!state) {
+      return {
+        nodeId,
+        bridgeSentences: this.minBridgeSentences,
+        consecutiveFailures: 0,
+        consecutiveSuccesses: 0,
+        totalFailures: 0,
+        totalSuccesses: 0,
+        conflictCount: 0,
+        policyRejectionCount: 0,
+        recentRejections: [],
+        guidance: [],
+        lastOutcome: null
+      };
+    }
+    return {
+      nodeId: state.nodeId,
+      bridgeSentences: state.bridgeSentences,
+      consecutiveFailures: state.consecutiveFailures,
+      consecutiveSuccesses: state.consecutiveSuccesses,
+      totalFailures: state.totalFailures,
+      totalSuccesses: state.totalSuccesses,
+      conflictCount: state.conflictCount,
+      policyRejectionCount: state.policyRejectionCount,
+      recentRejections: state.recentRejections.map((r) => ({ ...r })),
+      guidance: state.recentRejections.map((r) => r.guidance),
+      lastOutcome: state.lastOutcome
+    };
+  }
+
+  getState(nodeId) {
+    return this.getSliceConfig(nodeId);
+  }
+
+  reset(nodeId) {
+    if (nodeId) {
+      this._nodes.delete(nodeId);
+    } else {
+      this._nodes.clear();
+    }
+  }
+
+  snapshot() {
+    const out = {};
+    for (const nodeId of this._nodes.keys()) {
+      out[nodeId] = this.getSliceConfig(nodeId);
+    }
+    return out;
+  }
 }
 
 function getGraphSliceIndex(graph) {
@@ -33,7 +254,7 @@ function getGraphSliceIndex(graph) {
   for (let i = 0; i < graph.nodes.length; i++) {
     const n = graph.nodes[i];
     fullDocChars += (n.heading ? n.heading.length : 0) + (n.content ? n.content.length : 0);
-    if (n.kind === 'beat') {
+    if (isSectionNodeKind(n.kind)) {
       beatIndexById.set(n.nodeId, beats.length);
       beats.push(n);
     }
@@ -47,24 +268,56 @@ function getGraphSliceIndex(graph) {
     beatIndexById,
     fullDocChars,
     firstSentences: new Array(beats.length),
-    lastSentences: new Array(beats.length)
+    lastSentences: new Array(beats.length),
+    splitSentences: new Array(beats.length)
   };
   graphSliceIndexCache.set(graph, entry);
   return entry;
 }
 
-function getBeatFirstSentence(index, beatIdx) {
-  if (index.firstSentences[beatIdx] === undefined) {
-    index.firstSentences[beatIdx] = firstSentence(index.beats[beatIdx].content);
+function getBeatSentences(index, beatIdx) {
+  if (index.splitSentences[beatIdx] === undefined) {
+    index.splitSentences[beatIdx] = splitSentences(index.beats[beatIdx].content);
   }
-  return index.firstSentences[beatIdx];
+  return index.splitSentences[beatIdx];
 }
 
-function getBeatLastSentence(index, beatIdx) {
-  if (index.lastSentences[beatIdx] === undefined) {
-    index.lastSentences[beatIdx] = lastSentence(index.beats[beatIdx].content);
+function getBeatFirstBridge(index, beatIdx, sentenceCount) {
+  if (sentenceCount <= 1) {
+    if (index.firstSentences[beatIdx] === undefined) {
+      index.firstSentences[beatIdx] = firstSentence(index.beats[beatIdx].content);
+    }
+    return index.firstSentences[beatIdx];
   }
-  return index.lastSentences[beatIdx];
+  const parts = getBeatSentences(index, beatIdx);
+  if (parts.length === 0) return '';
+  return joinSentences(parts.slice(0, sentenceCount));
+}
+
+function getBeatLastBridge(index, beatIdx, sentenceCount) {
+  if (sentenceCount <= 1) {
+    if (index.lastSentences[beatIdx] === undefined) {
+      index.lastSentences[beatIdx] = lastSentence(index.beats[beatIdx].content);
+    }
+    return index.lastSentences[beatIdx];
+  }
+  const parts = getBeatSentences(index, beatIdx);
+  if (parts.length === 0) return '';
+  return joinSentences(parts.slice(-sentenceCount));
+}
+
+function findPrevNonEmptyBeatIdx(index, startIdx) {
+  for (let i = startIdx - 1; i >= 0; i--) {
+    if (index.beats[i].content && /\S/.test(index.beats[i].content)) return i;
+  }
+  return -1;
+}
+
+function findNextNonEmptyBeatIdx(index, startIdx) {
+  for (let i = startIdx + 1; i < index.beats.length; i++) {
+    if (index.beats[i].content && /\S/.test(index.beats[i].content)) return i;
+  }
+  return -1;
 }
 
 function getWriterPacketIndex(writerPacket) {
@@ -139,17 +392,40 @@ function lookupOrdered(ids, indexMap) {
 }
 
 /**
- * Builds a minimal-context single-beat edit packet (target node + 1-sentence prev/next bridge + ONLY bound facts/redlines).
- * Uses cached graph and writerPacket indexes so slicing all N beats runs in O(N) total time.
+ * Builds a minimal-context single-beat/section edit packet (target node + adaptive prev/next bridge
+ * + ONLY bound facts/redlines + optional rejection guidance from PatchFeedbackTracker).
+ * Uses cached graph and writerPacket indexes so slicing all N sections runs in O(N) total time.
  */
-function extractMinimalEditSlice(graph, targetNodeId, { writerPacket = null, editInstruction = '' } = {}) {
+function extractMinimalEditSlice(graph, targetNodeId, {
+  writerPacket = null,
+  editInstruction = '',
+  bridgeSentences = null,
+  feedbackTracker = null,
+  rejectionGuidance = null
+} = {}) {
   const node = graph.nodeMap[targetNodeId];
   if (!node) throw new Error(`找不到目标节点: ${targetNodeId}`);
 
+  const trackerConfig = feedbackTracker && typeof feedbackTracker.getSliceConfig === 'function'
+    ? feedbackTracker.getSliceConfig(targetNodeId)
+    : null;
+
+  const effectiveBridgeSentences = Number.isInteger(bridgeSentences) && bridgeSentences >= 1
+    ? bridgeSentences
+    : (trackerConfig ? trackerConfig.bridgeSentences : 1);
+
+  const guidance = Array.isArray(rejectionGuidance)
+    ? rejectionGuidance.filter(Boolean)
+    : (trackerConfig ? trackerConfig.guidance : []);
+
   const graphIndex = getGraphSliceIndex(graph);
   const beatIdx = graphIndex.beatIndexById.has(targetNodeId) ? graphIndex.beatIndexById.get(targetNodeId) : -1;
-  const prevBridge = beatIdx > 0 ? getBeatLastSentence(graphIndex, beatIdx - 1) : null;
-  const nextBridge = beatIdx >= 0 && beatIdx < graphIndex.beats.length - 1 ? getBeatFirstSentence(graphIndex, beatIdx + 1) : null;
+  const prevIdx = beatIdx >= 0 ? findPrevNonEmptyBeatIdx(graphIndex, beatIdx) : -1;
+  const nextIdx = beatIdx >= 0 ? findNextNonEmptyBeatIdx(graphIndex, beatIdx) : -1;
+  const prevBridge = prevIdx >= 0 ? getBeatLastBridge(graphIndex, prevIdx, effectiveBridgeSentences) : null;
+  const nextBridge = nextIdx >= 0 ? getBeatFirstBridge(graphIndex, nextIdx, effectiveBridgeSentences) : null;
+
+  const parentNode = node.parentSectionId ? graph.nodeMap[node.parentSectionId] : null;
 
   const wpIndex = getWriterPacketIndex(writerPacket);
   const boundFacts = wpIndex ? lookupOrdered(node.anchors.facts, wpIndex.factsById) : [];
@@ -159,15 +435,18 @@ function extractMinimalEditSlice(graph, targetNodeId, { writerPacket = null, edi
   const slicePrompt = [
     `# 局部改稿任务（仅输出 ${node.nodeId} 的替换内容，严禁重吐整篇文章！）`,
     `- 目标节点：\`${node.nodeId}\`（预期版本锁 \`expectedNodeRev=${node.nodeRev}\`）`,
+    graph.profileId ? `- 文档 Profile：\`${graph.profileId}\`` : '',
+    parentNode && parentNode.heading ? `- 所属上级章节：${parentNode.heading}` : '',
     node.heading ? `- 小标题：${node.heading}` : '',
-    prevBridge ? `- 上段尾句衔接：${prevBridge}` : '',
-    nextBridge ? `- 下段首句衔接：${nextBridge}` : '',
+    prevBridge ? `- 上段尾句衔接（${effectiveBridgeSentences} 句）：${prevBridge}` : '',
+    nextBridge ? `- 下段首句衔接（${effectiveBridgeSentences} 句）：${nextBridge}` : '',
     `- 修改指令：${editInstruction || '按要求优化本段表达'}`,
     '',
     '## 当前原文',
     node.content,
     boundFacts.length ? '\n## 仅本段绑定事实\n' + boundFacts.map((f) => `- [${f.fact_id}] ${f.claim}（边界：${f.must_keep_boundary}）`).join('\n') : '',
-    redlines.length ? '\n## 红线\n' + redlines.map((r) => `- ${r}`).join('\n') : ''
+    redlines.length ? '\n## 红线\n' + redlines.map((r) => `- ${r}`).join('\n') : '',
+    guidance.length ? '\n## 近期补丁拒绝/冲突修复指引\n' + guidance.map((g) => `- ${g}`).join('\n') : ''
   ].filter(Boolean).join('\n');
 
   const fullDocChars = graphIndex.fullDocChars;
@@ -179,6 +458,16 @@ function extractMinimalEditSlice(graph, targetNodeId, { writerPacket = null, edi
     humanLocked: node.humanLocked,
     prevBridge,
     nextBridge,
+    bridgeSentences: effectiveBridgeSentences,
+    rejectionGuidance: guidance,
+    adaptation: {
+      adaptive: Boolean(trackerConfig),
+      bridgeSentences: effectiveBridgeSentences,
+      consecutiveFailures: trackerConfig ? trackerConfig.consecutiveFailures : 0,
+      conflictCount: trackerConfig ? trackerConfig.conflictCount : 0,
+      policyRejectionCount: trackerConfig ? trackerConfig.policyRejectionCount : 0,
+      guidanceCount: guidance.length
+    },
     boundFactsCount: boundFacts.length,
     boundDemosCount: boundDemos.length,
     slicePrompt,
@@ -191,4 +480,7 @@ function extractMinimalEditSlice(graph, targetNodeId, { writerPacket = null, edi
   };
 }
 
-module.exports = { extractMinimalEditSlice };
+module.exports = {
+  extractMinimalEditSlice,
+  PatchFeedbackTracker
+};
