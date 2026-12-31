@@ -2,7 +2,7 @@
 const { parseBeatGraph, renderBeatGraph, extractAnchors, revHash } = require('./beat-graph.cjs');
 const { computeBlastRadius } = require('./blast-radius.cjs');
 const { extractMinimalEditSlice } = require('./slice-extractor.cjs');
-const { applyBeatPatches } = require('./patch-engine.cjs');
+const { applyBeatPatches, normalizeForPolicyCheck } = require('./patch-engine.cjs');
 
 module.exports = {
   parseBeatGraph,
@@ -11,5 +11,6 @@ module.exports = {
   revHash,
   computeBlastRadius,
   extractMinimalEditSlice,
-  applyBeatPatches
+  applyBeatPatches,
+  normalizeForPolicyCheck
 };

@@ -1,5 +1,8 @@
 'use strict';
 
+const graphSliceIndexCache = new WeakMap();
+const writerPacketIndexCache = new WeakMap();
+
 function firstSentence(text) {
   const clean = String(text || '').replace(/\n+/g, ' ').trim();
   const m = clean.match(/^.+?[。！？.!?]/);
@@ -12,28 +15,146 @@ function lastSentence(text) {
   return parts.length ? parts[parts.length - 1] : clean.slice(-90);
 }
 
+function getGraphSliceIndex(graph) {
+  const cached = graphSliceIndexCache.get(graph);
+  if (
+    cached &&
+    cached.nodesRef === graph.nodes &&
+    cached.nodeCount === graph.nodes.length &&
+    cached.docRev === graph.docRev
+  ) {
+    return cached;
+  }
+
+  const beats = [];
+  const beatIndexById = new Map();
+  let fullDocChars = 0;
+
+  for (let i = 0; i < graph.nodes.length; i++) {
+    const n = graph.nodes[i];
+    fullDocChars += (n.heading ? n.heading.length : 0) + (n.content ? n.content.length : 0);
+    if (n.kind === 'beat') {
+      beatIndexById.set(n.nodeId, beats.length);
+      beats.push(n);
+    }
+  }
+
+  const entry = {
+    nodesRef: graph.nodes,
+    nodeCount: graph.nodes.length,
+    docRev: graph.docRev,
+    beats,
+    beatIndexById,
+    fullDocChars,
+    firstSentences: new Array(beats.length),
+    lastSentences: new Array(beats.length)
+  };
+  graphSliceIndexCache.set(graph, entry);
+  return entry;
+}
+
+function getBeatFirstSentence(index, beatIdx) {
+  if (index.firstSentences[beatIdx] === undefined) {
+    index.firstSentences[beatIdx] = firstSentence(index.beats[beatIdx].content);
+  }
+  return index.firstSentences[beatIdx];
+}
+
+function getBeatLastSentence(index, beatIdx) {
+  if (index.lastSentences[beatIdx] === undefined) {
+    index.lastSentences[beatIdx] = lastSentence(index.beats[beatIdx].content);
+  }
+  return index.lastSentences[beatIdx];
+}
+
+function getWriterPacketIndex(writerPacket) {
+  if (!writerPacket || typeof writerPacket !== 'object') return null;
+
+  const factAtoms = Array.isArray(writerPacket.fact_atoms) ? writerPacket.fact_atoms : [];
+  const demoStoryboard = Array.isArray(writerPacket.demo_storyboard) ? writerPacket.demo_storyboard : [];
+
+  const cached = writerPacketIndexCache.get(writerPacket);
+  if (
+    cached &&
+    cached.factAtomsRef === factAtoms &&
+    cached.factAtomsLen === factAtoms.length &&
+    cached.demoRef === demoStoryboard &&
+    cached.demoLen === demoStoryboard.length
+  ) {
+    return cached;
+  }
+
+  const factsById = new Map();
+  for (let i = 0; i < factAtoms.length; i++) {
+    const f = factAtoms[i];
+    if (!f || f.fact_id == null) continue;
+    let bucket = factsById.get(f.fact_id);
+    if (!bucket) {
+      bucket = [];
+      factsById.set(f.fact_id, bucket);
+    }
+    bucket.push({ item: f, order: i });
+  }
+
+  const demosById = new Map();
+  for (let i = 0; i < demoStoryboard.length; i++) {
+    const d = demoStoryboard[i];
+    if (!d || d.demo_id == null) continue;
+    let bucket = demosById.get(d.demo_id);
+    if (!bucket) {
+      bucket = [];
+      demosById.set(d.demo_id, bucket);
+    }
+    bucket.push({ item: d, order: i });
+  }
+
+  const entry = {
+    factAtomsRef: factAtoms,
+    factAtomsLen: factAtoms.length,
+    demoRef: demoStoryboard,
+    demoLen: demoStoryboard.length,
+    factsById,
+    demosById
+  };
+  writerPacketIndexCache.set(writerPacket, entry);
+  return entry;
+}
+
+function lookupOrdered(ids, indexMap) {
+  if (!ids || ids.length === 0) return [];
+  const hits = [];
+  for (let i = 0; i < ids.length; i++) {
+    const bucket = indexMap.get(ids[i]);
+    if (!bucket) continue;
+    for (let j = 0; j < bucket.length; j++) {
+      hits.push(bucket[j]);
+    }
+  }
+  if (hits.length > 1) {
+    hits.sort((a, b) => a.order - b.order);
+  }
+  const out = new Array(hits.length);
+  for (let i = 0; i < hits.length; i++) out[i] = hits[i].item;
+  return out;
+}
+
 /**
  * Builds a minimal-context single-beat edit packet (target node + 1-sentence prev/next bridge + ONLY bound facts/redlines).
- * Cuts edit prompt + completion tokens by ~75-88% vs whole-article rewrite.
+ * Uses cached graph and writerPacket indexes so slicing all N beats runs in O(N) total time.
  */
 function extractMinimalEditSlice(graph, targetNodeId, { writerPacket = null, editInstruction = '' } = {}) {
   const node = graph.nodeMap[targetNodeId];
   if (!node) throw new Error(`找不到目标节点: ${targetNodeId}`);
 
-  const beats = graph.nodes.filter((n) => n.kind === 'beat');
-  const beatIdx = beats.findIndex((b) => b.nodeId === targetNodeId);
-  const prevBridge = beatIdx > 0 ? lastSentence(beats[beatIdx - 1].content) : null;
-  const nextBridge = beatIdx >= 0 && beatIdx < beats.length - 1 ? firstSentence(beats[beatIdx + 1].content) : null;
+  const graphIndex = getGraphSliceIndex(graph);
+  const beatIdx = graphIndex.beatIndexById.has(targetNodeId) ? graphIndex.beatIndexById.get(targetNodeId) : -1;
+  const prevBridge = beatIdx > 0 ? getBeatLastSentence(graphIndex, beatIdx - 1) : null;
+  const nextBridge = beatIdx >= 0 && beatIdx < graphIndex.beats.length - 1 ? getBeatFirstSentence(graphIndex, beatIdx + 1) : null;
 
-  const boundFacts = [];
-  const boundDemos = [];
+  const wpIndex = getWriterPacketIndex(writerPacket);
+  const boundFacts = wpIndex ? lookupOrdered(node.anchors.facts, wpIndex.factsById) : [];
+  const boundDemos = wpIndex ? lookupOrdered(node.anchors.demos, wpIndex.demosById) : [];
   const redlines = writerPacket?.decision_lock?.hard_redlines || [];
-  if (writerPacket) {
-    const fSet = new Set(node.anchors.facts);
-    const dSet = new Set(node.anchors.demos);
-    for (const f of (writerPacket.fact_atoms || [])) if (fSet.has(f.fact_id)) boundFacts.push(f);
-    for (const d of (writerPacket.demo_storyboard || [])) if (dSet.has(d.demo_id)) boundDemos.push(d);
-  }
 
   const slicePrompt = [
     `# 局部改稿任务（仅输出 ${node.nodeId} 的替换内容，严禁重吐整篇文章！）`,
@@ -49,7 +170,7 @@ function extractMinimalEditSlice(graph, targetNodeId, { writerPacket = null, edi
     redlines.length ? '\n## 红线\n' + redlines.map((r) => `- ${r}`).join('\n') : ''
   ].filter(Boolean).join('\n');
 
-  const fullDocChars = graph.nodes.reduce((sum, n) => sum + (n.heading?.length || 0) + n.content.length, 0);
+  const fullDocChars = graphIndex.fullDocChars;
   const sliceChars = slicePrompt.length;
 
   return {
