@@ -3,6 +3,7 @@ const { isSectionNodeKind } = require('./beat-graph.cjs');
 
 const graphSliceIndexCache = new WeakMap();
 const writerPacketIndexCache = new WeakMap();
+const rejectionGroupCache = new WeakMap();
 
 const CONFLICT_CODES = new Set(['CAS_CONFLICT', 'CAS_MISSING_REV']);
 const POLICY_CODES = new Set([
@@ -11,12 +12,46 @@ const POLICY_CODES = new Set([
   'STRUCTURAL_BOUNDARY_VIOLATION',
   'POST_PATCH_INVARIANT_VIOLATION',
   'LOCKED_NODE_INTEGRITY_VIOLATION',
+  'PROFILE_DRIFT_LOCK_BYPASS',
   'DELTA_RHYTHM_VIOLATION',
   'POLICY_AMBIGUITY_REJECTED',
   'HUMAN_LOCKED',
   'EMPTY_PATCH',
   'EMPTY_HEADING'
 ]);
+
+function getGroupedRejections(rejected) {
+  const len = rejected.length;
+  const first = rejected[0];
+  const last = rejected[len - 1];
+  const cached = rejectionGroupCache.get(rejected);
+  if (cached && cached.len === len && cached.first === first && cached.last === last) {
+    return cached;
+  }
+
+  const byNode = new Map();
+  const docWide = [];
+  const allValid = [];
+  for (let i = 0; i < len; i++) {
+    const r = rejected[i];
+    if (!r) continue;
+    allValid.push(r);
+    if (r.nodeId) {
+      let bucket = byNode.get(r.nodeId);
+      if (!bucket) {
+        bucket = [];
+        byNode.set(r.nodeId, bucket);
+      }
+      bucket.push(r);
+    } else {
+      docWide.push(r);
+    }
+  }
+
+  const entry = { len, first, last, byNode, docWide, allValid };
+  rejectionGroupCache.set(rejected, entry);
+  return entry;
+}
 
 function firstSentence(text) {
   const clean = String(text || '').replace(/\n+/g, ' ').trim();
@@ -69,6 +104,9 @@ function formatGuidanceLine(rej) {
   if (code === 'DELTA_RHYTHM_VIOLATION') {
     return `[${code}] ${detail}（请拆分为更短的移动端段落）`;
   }
+  if (code === 'PROFILE_DRIFT_LOCK_BYPASS') {
+    return `[${code}] ${detail}（请保留当前文档 Profile 的关键结构或锚点信号，避免导致已锁定节点失锁）`;
+  }
   return `[${code}] ${detail}`;
 }
 
@@ -115,9 +153,10 @@ class PatchFeedbackTracker {
 
   /**
    * Records a patch outcome for `nodeId`.
-   * Accepts either a full `applyBeatPatches()` result object or a single `{ ok, code, detail }` object.
+   * Accepts either a full `applyBeatPatches()` result object, a single `{ ok, code, detail }` object,
+   * and an optional pre-grouped `nodeRejections` array to avoid O(N^2) filtering across large batches.
    */
-  recordPatchResult(nodeId, result) {
+  recordPatchResult(nodeId, result, pregroupedRejections = null) {
     if (!nodeId) throw new Error('recordPatchResult requires a non-empty nodeId');
     const state = this._ensure(nodeId);
     const now = Date.now();
@@ -142,11 +181,20 @@ class PatchFeedbackTracker {
       return this.getSliceConfig(nodeId);
     }
 
-    // Collect relevant rejections for this node
+    // Collect relevant rejections for this node in O(1) amortized time
     let nodeRejections = [];
-    if (result && Array.isArray(result.rejected) && result.rejected.length > 0) {
-      const matched = result.rejected.filter((r) => r && r.nodeId === nodeId);
-      nodeRejections = matched.length > 0 ? matched : result.rejected.filter(Boolean);
+    if (Array.isArray(pregroupedRejections) && pregroupedRejections.length > 0) {
+      nodeRejections = pregroupedRejections.filter(Boolean);
+    } else if (result && Array.isArray(result.rejected) && result.rejected.length > 0) {
+      const grouped = getGroupedRejections(result.rejected);
+      const matched = grouped.byNode.get(nodeId);
+      if (matched && matched.length > 0) {
+        nodeRejections = matched;
+      } else if (grouped.docWide.length > 0) {
+        nodeRejections = grouped.docWide;
+      } else {
+        nodeRejections = grouped.allValid;
+      }
     } else if (result && typeof result === 'object' && (result.code || result.detail)) {
       nodeRejections = [result];
     } else {

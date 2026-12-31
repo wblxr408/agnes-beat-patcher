@@ -371,11 +371,12 @@ function parseWechatRawItems(lines, startLineIdx) {
     const hasLeadingBom = i === 0 && line.text.startsWith('\uFEFF');
     const colOffset = hasLeadingBom ? 1 : 0;
     const text = hasLeadingBom ? line.text.slice(1) : line.text;
+    const cleanLine = hasLeadingBom ? { ...line, start: line.start + colOffset, text } : line;
 
     if (fence) {
-      if (mode === 'body' && curBeat) curBeat.bodyLines.push(line);
-      else if (mode === 'cover' && curCover) curCover.lines.push(line);
-      else if (mode === 'self_check' && curSelf) curSelf.lines.push(line);
+      if (mode === 'body' && curBeat) curBeat.bodyLines.push(cleanLine);
+      else if (mode === 'cover' && curCover) curCover.lines.push(cleanLine);
+      else if (mode === 'self_check' && curSelf) curSelf.lines.push(cleanLine);
       if (isFenceClose(text, fence)) fence = null;
       continue;
     }
@@ -395,16 +396,16 @@ function parseWechatRawItems(lines, startLineIdx) {
             headingLine: null,
             headingStart: null,
             headingEnd: null,
-            bodyLines: [line],
+            bodyLines: [cleanLine],
             lineNumber: line.lineNumber
           };
         } else {
-          curBeat.bodyLines.push(line);
+          curBeat.bodyLines.push(cleanLine);
         }
       } else if (mode === 'cover' && curCover) {
-        curCover.lines.push(line);
+        curCover.lines.push(cleanLine);
       } else if (mode === 'self_check' && curSelf) {
-        curSelf.lines.push(line);
+        curSelf.lines.push(cleanLine);
       }
       continue;
     }
@@ -462,9 +463,9 @@ function parseWechatRawItems(lines, startLineIdx) {
         });
       }
     } else if (mode === 'cover') {
-      if (curCover) curCover.lines.push(line);
+      if (curCover) curCover.lines.push(cleanLine);
     } else if (mode === 'self_check') {
-      if (curSelf) curSelf.lines.push(line);
+      if (curSelf) curSelf.lines.push(cleanLine);
     } else if (mode === 'body') {
       const h3 = H3_HEADING_RE.exec(text);
       if (h3) {
@@ -486,14 +487,14 @@ function parseWechatRawItems(lines, startLineIdx) {
           headingLevel: 3,
           headingMarker: h3[1],
           hasHeadingLine: true,
-          headingLine: hasLeadingBom ? { ...line, start: line.start + colOffset } : line,
+          headingLine: cleanLine,
           headingStart,
           headingEnd,
           bodyLines: [],
           lineNumber: line.lineNumber
         };
       } else if (curBeat) {
-        curBeat.bodyLines.push(line);
+        curBeat.bodyLines.push(cleanLine);
       } else if (/\S/.test(text)) {
         curBeat = {
           kind: 'beat',
@@ -505,7 +506,7 @@ function parseWechatRawItems(lines, startLineIdx) {
           headingLine: null,
           headingStart: null,
           headingEnd: null,
-          bodyLines: [line],
+          bodyLines: [cleanLine],
           lineNumber: line.lineNumber
         };
       }
@@ -524,7 +525,7 @@ function parseWechatRawItems(lines, startLineIdx) {
  * Generic / PRD / Feishu sectioned Markdown parser with automatic H1-H4 structure detection
  * and byte-identical span slicing.
  */
-function parseSectionedMarkdownRawItems(lines, startLineIdx, profile) {
+function parseSectionedMarkdownRawItems(lines, startLineIdx, profile, lockOpts = {}) {
   const allowCallouts = Boolean(profile.calloutBlocks);
   const foundHeadings = [];
   let fence = null;
@@ -570,7 +571,14 @@ function parseSectionedMarkdownRawItems(lines, startLineIdx, profile) {
     }
   }
 
-  const headingStructure = detectHeadingStructure(foundHeadings, { treatSingleH1AsTitle: true });
+  // Check approval lock on a sole H1 BEFORE treating it as an unlocked document title with separate body
+  const soleH1IsAutoLocked =
+    foundHeadings.length > 0 &&
+    foundHeadings[0].level === 1 &&
+    shouldAutoLockSection(profile, foundHeadings[0].heading, lockOpts);
+  const headingStructure = detectHeadingStructure(foundHeadings, {
+    treatSingleH1AsTitle: !soleH1IsAutoLocked
+  });
   const docTitleHeading = headingStructure.hasDocTitle ? foundHeadings[0] : null;
   const sectionHeadingByLine = new Map();
   const sectionHeadings = headingStructure.hasDocTitle ? foundHeadings.slice(1) : foundHeadings;
@@ -615,6 +623,7 @@ function parseSectionedMarkdownRawItems(lines, startLineIdx, profile) {
     const hasLeadingBom = i === 0 && line.text.startsWith('\uFEFF');
     const colOffset = hasLeadingBom ? 1 : 0;
     const text = hasLeadingBom ? line.text.slice(1) : line.text;
+    const cleanLine = hasLeadingBom ? { ...line, start: line.start + colOffset, text } : line;
 
     const sh = sectionHeadingByLine.get(i);
     if (sh) {
@@ -636,7 +645,7 @@ function parseSectionedMarkdownRawItems(lines, startLineIdx, profile) {
         headingLevel: sh.level,
         headingMarker: sh.prefix,
         hasHeadingLine: true,
-        headingLine: sh.hasLeadingBom ? { ...line, start: line.start + sh.colOffset } : line,
+        headingLine: cleanLine,
         headingStart,
         headingEnd,
         bodyLines: [],
@@ -646,7 +655,7 @@ function parseSectionedMarkdownRawItems(lines, startLineIdx, profile) {
     }
 
     if (curSection) {
-      curSection.bodyLines.push(line);
+      curSection.bodyLines.push(cleanLine);
     } else if (/\S/.test(text)) {
       const defaultIntroHeading = /[\u4e00-\u9fff]/.test(text) ? '导语' : 'Introduction';
       curSection = {
@@ -659,7 +668,7 @@ function parseSectionedMarkdownRawItems(lines, startLineIdx, profile) {
         headingLine: null,
         headingStart: null,
         headingEnd: null,
-        bodyLines: [hasLeadingBom ? { ...line, start: line.start + colOffset } : line],
+        bodyLines: [cleanLine],
         lineNumber: line.lineNumber
       };
     }
@@ -673,7 +682,7 @@ function parseSectionedMarkdownRawItems(lines, startLineIdx, profile) {
  * Xiaohongshu short social note parser: detects title / cover / body sections / trailing hashtag block
  * with byte-identical span slicing.
  */
-function parseXiaohongshuRawItems(lines, startLineIdx, profile) {
+function parseXiaohongshuRawItems(lines, startLineIdx, profile, lockOpts = {}) {
   const rawItems = [];
   const explicitLines = new Map();
   let titleNum = 0;
@@ -743,11 +752,12 @@ function parseXiaohongshuRawItems(lines, startLineIdx, profile) {
     const hasLeadingBom = i === 0 && line.text.startsWith('\uFEFF');
     const colOffset = hasLeadingBom ? 1 : 0;
     const text = hasLeadingBom ? line.text.slice(1) : line.text;
+    const cleanLine = hasLeadingBom ? { ...line, start: line.start + colOffset, text } : line;
 
     if (fence) {
-      if (mode === 'body' && curSection) curSection.bodyLines.push(line);
-      else if (mode === 'cover' && curCover) curCover.lines.push(line);
-      else if (mode === 'tags' && curTags) curTags.lines.push(line);
+      if (mode === 'body' && curSection) curSection.bodyLines.push(cleanLine);
+      else if (mode === 'cover' && curCover) curCover.lines.push(cleanLine);
+      else if (mode === 'tags' && curTags) curTags.lines.push(cleanLine);
       if (isFenceClose(text, fence)) fence = null;
       continue;
     }
@@ -767,24 +777,24 @@ function parseXiaohongshuRawItems(lines, startLineIdx, profile) {
             headingLine: null,
             headingStart: null,
             headingEnd: null,
-            bodyLines: [line],
+            bodyLines: [cleanLine],
             lineNumber: line.lineNumber
           };
         } else {
-          curSection.bodyLines.push(line);
+          curSection.bodyLines.push(cleanLine);
         }
       } else if (mode === 'cover' && curCover) {
-        curCover.lines.push(line);
+        curCover.lines.push(cleanLine);
       } else if (mode === 'tags' && curTags) {
-        curTags.lines.push(line);
+        curTags.lines.push(cleanLine);
       }
       continue;
     }
 
-    // Single leading H1 as note title
+    // Single leading H1 as note title (unless approval-locked, in which case keep as locked section with its body)
     if (h1Count === 1 && i === firstH1LineIdx) {
       const hm = ATX_H1_H4_RE.exec(text);
-      if (hm) {
+      if (hm && !shouldAutoLockSection(profile, hm[3], lockOpts)) {
         flushCurrent();
         titleNum++;
         hasDocTitle = true;
@@ -854,7 +864,7 @@ function parseXiaohongshuRawItems(lines, startLineIdx, profile) {
         headingLevel: level,
         headingMarker: hm[1],
         hasHeadingLine: true,
-        headingLine: hasLeadingBom ? { ...line, start: line.start + colOffset } : line,
+        headingLine: cleanLine,
         headingStart,
         headingEnd,
         bodyLines: [],
@@ -901,12 +911,12 @@ function parseXiaohongshuRawItems(lines, startLineIdx, profile) {
         });
       }
     } else if (mode === 'cover') {
-      if (curCover) curCover.lines.push(line);
+      if (curCover) curCover.lines.push(cleanLine);
     } else if (mode === 'tags') {
-      if (curTags) curTags.lines.push(line);
+      if (curTags) curTags.lines.push(cleanLine);
     } else if (mode === 'body') {
       if (curSection) {
-        curSection.bodyLines.push(line);
+        curSection.bodyLines.push(cleanLine);
       } else if (/\S/.test(text)) {
         curSection = {
           kind: 'section',
@@ -918,7 +928,7 @@ function parseXiaohongshuRawItems(lines, startLineIdx, profile) {
           headingLine: null,
           headingStart: null,
           headingEnd: null,
-          bodyLines: [line],
+          bodyLines: [cleanLine],
           lineNumber: line.lineNumber
         };
       }
@@ -1008,13 +1018,14 @@ function parseBeatGraph(markdown, {
     ? [...new Set(anchorPrefixes.map((p) => String(p).trim()).filter(Boolean))]
     : activeProfile.anchorPrefixes;
 
+  const lockOpts = { autoLockApprovedSections, lockAcceptanceSections };
   let parsed;
   if (activeProfile.parserMode === 'wechat-draft') {
     parsed = parseWechatRawItems(lines, startLineIdx);
   } else if (activeProfile.parserMode === 'xiaohongshu-post') {
-    parsed = parseXiaohongshuRawItems(lines, startLineIdx, activeProfile);
+    parsed = parseXiaohongshuRawItems(lines, startLineIdx, activeProfile, lockOpts);
   } else {
-    parsed = parseSectionedMarkdownRawItems(lines, startLineIdx, activeProfile);
+    parsed = parseSectionedMarkdownRawItems(lines, startLineIdx, activeProfile, lockOpts);
   }
 
   const { rawItems, explicitLines, headingStructure } = parsed;
@@ -1064,7 +1075,8 @@ function parseBeatGraph(markdown, {
     } else if (item.kind === 'cover' || item.kind === 'self_check' || item.kind === 'tags') {
       const { firstIdx, lastIdx } = trimNonEmptyRange(item.lines);
       if (firstIdx === -1) continue;
-      const contentStart = item.lines[firstIdx].start;
+      let contentStart = item.lines[firstIdx].start;
+      if (contentStart === 0 && rawSource.startsWith('\uFEFF')) contentStart = 1;
       const contentEnd = item.lines[lastIdx].end;
       const content = rawSource.slice(contentStart, contentEnd).replace(/\r\n/g, '\n');
       const nodeId = item.kind === 'cover' ? 'COVER' : (item.kind === 'tags' ? 'TAGS' : 'SELF-CHECK');
@@ -1103,6 +1115,7 @@ function parseBeatGraph(markdown, {
 
       if (firstIdx !== -1) {
         contentStart = item.bodyLines[firstIdx].start;
+        if (contentStart === 0 && rawSource.startsWith('\uFEFF')) contentStart = 1;
         contentEnd = item.bodyLines[lastIdx].end;
         content = rawSource.slice(contentStart, contentEnd).replace(/\r\n/g, '\n');
         nodeStart = item.hasHeadingLine ? item.headingLine.start : contentStart;
@@ -1116,21 +1129,23 @@ function parseBeatGraph(markdown, {
         isEmptyBody = true;
       }
 
-      // Maintain parent hierarchy for nested heading levels
+      // Maintain parent hierarchy and propagate approval locks down nested subsections
       const level = item.headingLevel || 3;
       let parentSectionId = null;
+      let parentAutoLocked = false;
+      const directAutoLocked = shouldAutoLockSection(activeProfile, item.heading, lockOpts);
       if (item.kind === 'section' && item.hasHeadingLine) {
         while (sectionStack.length > 0 && sectionStack[sectionStack.length - 1].level >= level) {
           sectionStack.pop();
         }
-        parentSectionId = sectionStack.length > 0 ? sectionStack[sectionStack.length - 1].nodeId : null;
-        sectionStack.push({ nodeId, level, heading: item.heading });
+        const parentEntry = sectionStack.length > 0 ? sectionStack[sectionStack.length - 1] : null;
+        parentSectionId = parentEntry ? parentEntry.nodeId : null;
+        parentAutoLocked = Boolean(parentEntry && parentEntry.autoLocked);
       }
-
-      const autoLocked = shouldAutoLockSection(activeProfile, item.heading, {
-        autoLockApprovedSections,
-        lockAcceptanceSections
-      });
+      const autoLocked = directAutoLocked || parentAutoLocked;
+      if (item.kind === 'section' && item.hasHeadingLine) {
+        sectionStack.push({ nodeId, level, heading: item.heading, autoLocked });
+      }
 
       const anchors = extractAnchors(`${item.heading}\n${content}`, anchorOpts);
       const nodeData = {
@@ -1152,7 +1167,7 @@ function parseBeatGraph(markdown, {
       if (item.kind === 'section') {
         nodeData.headingLevel = level;
         nodeData.parentSectionId = parentSectionId;
-        if (autoLocked && !locked.has(nodeId)) {
+        if (autoLocked) {
           nodeData.autoLocked = true;
         }
       }

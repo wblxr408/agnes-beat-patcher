@@ -3,10 +3,11 @@
 const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/;
 const FENCE_CLOSE_RE = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/;
 const ATX_H1_H4_RE = /^([ ]{0,3}(#{1,4})[ \t]+)(\S(?:.*?\S)?)[ \t]*$/;
-const WECHAT_STRONG_H2_RE = /^[ ]{0,3}##\s*(?:候选标题|封面文案|自检)/;
+const WECHAT_SELF_CHECK_H2_RE = /^[ ]{0,3}##\s*自检/;
+const WECHAT_SHARED_H2_RE = /^[ ]{0,3}##\s*(?:候选标题|封面文案)/;
 const WECHAT_BODY_H2_RE = /^[ ]{0,3}##\s*正文(?:[ \t]|$)/;
 const XHS_SECTION_H2_RE = /^[ ]{0,3}##\s*(?:笔记标题|封面图|互动引导|话题标签|标签)(?:[ \t]|$)/;
-const XHS_HASHTAG_LINE_RE = /^[ \t]*(?:#[^\s#\[\]]+(?:[ \t]+#[^\s#\[\]]+)+|[#][^\s#\[\]]+[ \t]*\[TAG-[A-Za-z0-9_-]+\])/;
+const XHS_HASHTAG_LINE_RE = /^[ \t]*(?:#[^\s#\[\]]+(?:[ \t]+#[^\s#\[\]]+)+|#(?!\d+(?:[ \t]*$|[ \t]*\[))[^\s#\[\]]+(?:[ \t]*\[[A-Z]+-[A-Za-z0-9_-]+\])*[ \t]*$)/;
 const PRD_HEADER_RE = /(?:^|\b)(?:PRD|RFC|Requirements?|Functional Requirements?|Non-Functional Requirements?|API\s+(?:Design|Spec(?:ification)?|Contract)|Acceptance\s+Criteria|SLA|Risks?(?:\s*&\s*Mitigations?)?|KPIs?|Milestones?)(?:\b|$)|(?:需求背景|功能需求|非功能需求|接口设计|接口规范|验收标准|性能指标|风险评估|技术方案)/i;
 const FEISHU_HEADER_RE = /(?:^|\b)(?:SOP|Meeting\s+(?:Notes?|Minutes?|Memo)|Weekly\s+Report|Action\s+Items?|Decisions?|Runbook|Postmortem)(?:\b|$)|(?:标准操作|操作流程|会议纪要|周报|行动项|决策记录|待办事项|执行清单|发布流程)/i;
 const FEISHU_CALLOUT_RE = /^[ ]{0,3}(?:>[ \t]*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]|>[ \t]*(?:💡|⚠️|📌|✅|❗)|:::[ \t]*callout\b)/i;
@@ -294,8 +295,11 @@ function inspectMarkdownSignals(markdown) {
   }
 
   const headings = [];
-  let wechatStrongH2Count = 0;
+  let wechatSelfCheckH2Count = 0;
+  let wechatSharedH2Count = 0;
   let hasWechatBodyH2 = false;
+  let inWechatBodySection = false;
+  let wechatBodyH3Count = 0;
   let xhsSectionH2Count = 0;
   let xhsHashtagLines = 0;
   let xhsKeywordHits = 0;
@@ -326,8 +330,18 @@ function inspectMarkdownSignals(markdown) {
       continue;
     }
 
-    if (WECHAT_STRONG_H2_RE.test(line)) wechatStrongH2Count++;
-    if (WECHAT_BODY_H2_RE.test(line)) hasWechatBodyH2 = true;
+    if (WECHAT_SELF_CHECK_H2_RE.test(line)) {
+      wechatSelfCheckH2Count++;
+      inWechatBodySection = false;
+    } else if (WECHAT_SHARED_H2_RE.test(line)) {
+      wechatSharedH2Count++;
+      inWechatBodySection = false;
+    } else if (WECHAT_BODY_H2_RE.test(line)) {
+      hasWechatBodyH2 = true;
+      inWechatBodySection = true;
+    } else if (/^[ ]{0,3}##(?:[ \t]|$)/.test(line)) {
+      inWechatBodySection = false;
+    }
     if (XHS_SECTION_H2_RE.test(line)) xhsSectionH2Count++;
     if (XHS_HASHTAG_LINE_RE.test(line)) xhsHashtagLines++;
     if (/(?:小红书|种草|姐妹们|家人们|点赞收藏)/.test(line)) xhsKeywordHits++;
@@ -339,6 +353,7 @@ function inspectMarkdownSignals(markdown) {
       const level = hm[2].length;
       const text = hm[3];
       headings.push({ lineIdx: i, level, text });
+      if (inWechatBodySection && level === 3) wechatBodyH3Count++;
       if (PRD_HEADER_RE.test(text)) prdHeaderHits++;
       if (FEISHU_HEADER_RE.test(text)) feishuHeaderHits++;
     }
@@ -354,8 +369,11 @@ function inspectMarkdownSignals(markdown) {
 
   return {
     headings,
-    wechatStrongH2Count,
+    wechatSelfCheckH2Count,
+    wechatSharedH2Count,
+    wechatStrongH2Count: wechatSelfCheckH2Count + wechatSharedH2Count,
     hasWechatBodyH2,
+    wechatBodyH3Count,
     xhsSectionH2Count,
     xhsHashtagLines,
     xhsKeywordHits,
@@ -445,18 +463,27 @@ function detectDocumentProfile(markdown, { registry = defaultRegistry } = {}) {
     'generic-markdown': ['default structural Markdown fallback']
   };
 
-  // WeChat draft scoring
-  if (sig.wechatStrongH2Count > 0) {
-    scores['wechat-draft'] += 10 + sig.wechatStrongH2Count * 4;
-    reasons['wechat-draft'].push(`matched ${sig.wechatStrongH2Count} WeChat structural header(s) (候选标题/封面文案/自检)`);
+  // WeChat draft scoring (shared headings like 候选标题/封面文案 are weighted evidence, not unconditional overrides)
+  if (sig.wechatSelfCheckH2Count > 0) {
+    scores['wechat-draft'] += 8 + sig.wechatSelfCheckH2Count * 3;
+    reasons['wechat-draft'].push(`matched ${sig.wechatSelfCheckH2Count} WeChat self-check header(s) (自检)`);
+  }
+  if (sig.wechatSharedH2Count > 0) {
+    scores['wechat-draft'] += 4 + Math.min(4, sig.wechatSharedH2Count * 2);
+    reasons['wechat-draft'].push(`matched ${sig.wechatSharedH2Count} shared editorial header(s) (候选标题/封面文案)`);
   }
   if (sig.hasWechatBodyH2) {
-    scores['wechat-draft'] += 8;
-    reasons['wechat-draft'].push('matched WeChat "## 正文" section');
+    if (sig.wechatBodyH3Count > 0) {
+      scores['wechat-draft'] += 6 + Math.min(4, sig.wechatBodyH3Count);
+      reasons['wechat-draft'].push(`matched WeChat "## 正文" with ${sig.wechatBodyH3Count} H3 beat(s)`);
+    } else {
+      scores['wechat-draft'] += sig.wechatSharedH2Count > 0 ? 2 : 6;
+      reasons['wechat-draft'].push('matched "## 正文" section');
+    }
   }
   const wechatDomainAnchors = sig.anchorCounts.DEMO + sig.anchorCounts.ASSET;
   if (wechatDomainAnchors > 0 && (sig.hasWechatBodyH2 || sig.wechatStrongH2Count > 0)) {
-    scores['wechat-draft'] += Math.min(4, wechatDomainAnchors);
+    scores['wechat-draft'] += Math.min(4, wechatDomainAnchors * 2);
   }
 
   // PRD spec scoring
@@ -473,20 +500,24 @@ function detectDocumentProfile(markdown, { registry = defaultRegistry } = {}) {
   // Xiaohongshu post scoring
   const xhsAnchors = sig.anchorCounts.HOOK + sig.anchorCounts.IMG + sig.anchorCounts.TAG;
   if (xhsAnchors > 0) {
-    scores['xiaohongshu-post'] += 6 + xhsAnchors * 3;
+    scores['xiaohongshu-post'] += 8 + xhsAnchors * 3;
     reasons['xiaohongshu-post'].push(`matched ${xhsAnchors} Xiaohongshu anchor(s) (HOOK/IMG/TAG)`);
   }
   if (sig.xhsSectionH2Count > 0) {
-    scores['xiaohongshu-post'] += sig.xhsSectionH2Count * 4;
+    scores['xiaohongshu-post'] += 4 + sig.xhsSectionH2Count * 4;
     reasons['xiaohongshu-post'].push(`matched ${sig.xhsSectionH2Count} Xiaohongshu section header(s)`);
   }
   if (sig.xhsHashtagLines > 0) {
-    scores['xiaohongshu-post'] += 4 + sig.xhsHashtagLines * 2;
+    scores['xiaohongshu-post'] += 6 + sig.xhsHashtagLines * 2;
     reasons['xiaohongshu-post'].push(`matched ${sig.xhsHashtagLines} hashtag line(s)`);
   }
   if (sig.xhsKeywordHits > 0) {
     scores['xiaohongshu-post'] += Math.min(4, sig.xhsKeywordHits * 2);
     reasons['xiaohongshu-post'].push('matched Xiaohongshu style markers');
+  }
+  const hasStrongXhsSignal = xhsAnchors > 0 || sig.xhsSectionH2Count > 0 || sig.xhsHashtagLines > 0;
+  if (hasStrongXhsSignal && sig.wechatSharedH2Count > 0) {
+    scores['xiaohongshu-post'] += Math.min(4, sig.wechatSharedH2Count * 2);
   }
 
   // Feishu doc scoring
@@ -509,21 +540,34 @@ function detectDocumentProfile(markdown, { registry = defaultRegistry } = {}) {
   }
 
   // Custom registered profiles with optional detect(markdown, signals) scorer
+  let hasCustomProfileSignal = false;
   for (const prof of registry.list()) {
     if (prof.detect && !Object.prototype.hasOwnProperty.call(scores, prof.id)) {
       const customScore = Number(prof.detect(raw, sig)) || 0;
       if (customScore > 0) {
+        hasCustomProfileSignal = true;
         scores[prof.id] = customScore;
         reasons[prof.id] = [`custom detector score=${customScore}`];
       }
     }
   }
 
-  // Strong WeChat structural headers (候选标题 / 封面文案 / 自检) are unambiguous WeChat drafts
+  // Reserve unambiguous WeChat auto-selection for documents lacking competing XHS/PRD/Feishu/custom signals
   let selectedId = 'generic-markdown';
   let confidence = 'fallback';
 
-  if (sig.wechatStrongH2Count > 0) {
+  const hasCompetingSignal =
+    scores['xiaohongshu-post'] > 0 ||
+    scores['prd-spec'] > 0 ||
+    scores['feishu-doc'] > 0 ||
+    hasCustomProfileSignal;
+  const isUnambiguousWechat = !hasCompetingSignal && (
+    sig.wechatSelfCheckH2Count > 0 ||
+    (sig.hasWechatBodyH2 && sig.wechatBodyH3Count > 0) ||
+    (sig.wechatSharedH2Count > 0 && sig.hasWechatBodyH2)
+  );
+
+  if (isUnambiguousWechat) {
     selectedId = 'wechat-draft';
     confidence = 'high';
   } else {

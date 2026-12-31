@@ -11,6 +11,7 @@ const {
   CALLOUT_OPEN_RE,
   CALLOUT_CLOSE_RE
 } = require('./beat-graph.cjs');
+const { detectDocumentProfile } = require('./profiles.cjs');
 
 const INVISIBLE_FORMAT_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u2069\u00AD\uFEFF]/g;
 const LINE_BREAK_RE = /[\r\n\u2028\u2029]/;
@@ -55,7 +56,7 @@ function matchesPolicyPhrase(normalizedText, entry, caseInsensitive = false) {
  * - Unclosed fenced code blocks (and unclosed Feishu callout blocks when active)
  * - YAML frontmatter delimiter at byte 0 of the document
  */
-function findStructuralBoundaryViolation(content, node, profile) {
+function findStructuralBoundaryViolation(content, node, profile, rawSource = '') {
   const normalized = String(content ?? '').replace(/\r\n/g, '\n');
 
   if (node.kind === 'title') {
@@ -69,7 +70,8 @@ function findStructuralBoundaryViolation(content, node, profile) {
   }
 
   const lines = normalized.split('\n');
-  if (node.nodeStart === 0 && lines.length > 0 && /^\uFEFF?---[ \t]*$/.test(lines[0])) {
+  const isAtDocStart = node.nodeStart === 0 || (node.nodeStart === 1 && typeof rawSource === 'string' && rawSource.startsWith('\uFEFF'));
+  if (isAtDocStart && lines.length > 0 && /^\uFEFF?---[ \t]*$/.test(lines[0])) {
     return {
       reason: 'FRONTMATTER_INJECTION',
       line: 1,
@@ -294,24 +296,62 @@ function verifyPostPatchInvariants(beforeSnapshot, nextGraph, patchedSet, expect
   return violations;
 }
 
+function groupRejectionsByNode(rejected) {
+  const byNode = new Map();
+  const docWide = [];
+  if (!Array.isArray(rejected)) return { byNode, docWide };
+  for (let i = 0; i < rejected.length; i++) {
+    const r = rejected[i];
+    if (!r) continue;
+    if (r.nodeId) {
+      let bucket = byNode.get(r.nodeId);
+      if (!bucket) {
+        bucket = [];
+        byNode.set(r.nodeId, bucket);
+      }
+      bucket.push(r);
+    } else {
+      docWide.push(r);
+    }
+  }
+  return { byNode, docWide };
+}
+
 function recordFeedbackIfProvided(feedbackTracker, result, patches) {
   if (!feedbackTracker || typeof feedbackTracker.recordPatchResult !== 'function') return;
   if (result.ok) {
     for (const item of result.applied || []) {
       feedbackTracker.recordPatchResult(item.nodeId, result);
     }
-  } else {
-    const failedIds = new Set();
-    for (const r of result.rejected || []) {
-      if (r && r.nodeId) failedIds.add(r.nodeId);
+    return;
+  }
+
+  const { byNode, docWide } = groupRejectionsByNode(result.rejected);
+  if (byNode.size > 0) {
+    for (const [nid, nodeRejections] of byNode.entries()) {
+      feedbackTracker.recordPatchResult(nid, { ...result, rejected: nodeRejections }, nodeRejections);
     }
-    if (failedIds.size === 0 && Array.isArray(patches)) {
+    if (docWide.length > 0 && Array.isArray(patches)) {
+      const seenPatched = new Set();
       for (const p of patches) {
-        if (p && p.nodeId) failedIds.add(p.nodeId);
+        if (p && p.nodeId && !byNode.has(p.nodeId) && !seenPatched.has(p.nodeId)) {
+          seenPatched.add(p.nodeId);
+          feedbackTracker.recordPatchResult(p.nodeId, { ...result, rejected: docWide }, docWide);
+        }
       }
     }
+    return;
+  }
+
+  if (Array.isArray(patches)) {
+    const failedIds = new Set();
+    for (const p of patches) {
+      if (p && p.nodeId) failedIds.add(p.nodeId);
+    }
+    const fallbackResult = docWide.length > 0 ? { ...result, rejected: docWide } : result;
+    const pregrouped = docWide.length > 0 ? docWide : null;
     for (const nid of failedIds) {
-      feedbackTracker.recordPatchResult(nid, result);
+      feedbackTracker.recordPatchResult(nid, fallbackResult, pregrouped);
     }
   }
 }
@@ -375,7 +415,8 @@ function applyBeatPatches(markdown, patches = [], {
     heading: n.heading,
     content: n.content,
     nodeRev: n.nodeRev,
-    humanLocked: n.humanLocked
+    humanLocked: Boolean(n.humanLocked),
+    autoLocked: Boolean(n.autoLocked)
   }));
 
   if (!patches || patches.length === 0) {
@@ -571,7 +612,7 @@ function applyBeatPatches(markdown, patches = [], {
         continue;
       }
 
-      const boundaryViolation = findStructuralBoundaryViolation(nextText, node, activeProfile);
+      const boundaryViolation = findStructuralBoundaryViolation(nextText, node, activeProfile, graph.rawSource);
       if (boundaryViolation) {
         rejected.push({
           nodeId: p.nodeId,
@@ -736,6 +777,82 @@ function applyBeatPatches(markdown, patches = [], {
     };
     recordFeedbackIfProvided(feedbackTracker, failRes, patches);
     return failRes;
+  }
+
+  // When automatic profile selection was used, verify candidateMarkdown does not drift to another
+  // profile in a way that invalidates any previously auto-locked or locked node.
+  const usedAutoProfile = !profile || profile === 'auto';
+  if (usedAutoProfile) {
+    const detectedAfter = detectDocumentProfile(nextMarkdown);
+    if (detectedAfter.profileId !== graph.profileId) {
+      const protectedLockedBefore = beforeSnapshot.filter(
+        (b) => b.humanLocked && (!seenTargets.has(b.nodeId) || !allowUnlockOverride)
+      );
+      if (protectedLockedBefore.length > 0) {
+        let autoNextGraph = null;
+        let autoParseErr = null;
+        try {
+          autoNextGraph = parseBeatGraph(nextMarkdown, {
+            lockedNodeIds,
+            profile: 'auto',
+            anchorPrefixes,
+            autoLockApprovedSections,
+            lockAcceptanceSections
+          });
+        } catch (err) {
+          autoParseErr = err;
+        }
+
+        const driftViolations = [];
+        if (autoParseErr) {
+          driftViolations.push({
+            nodeId: protectedLockedBefore[0].nodeId,
+            code: 'PROFILE_DRIFT_LOCK_BYPASS',
+            beforeProfileId: graph.profileId,
+            afterProfileId: detectedAfter.profileId,
+            detail: `补丁导致自动识别 Profile 从 "${graph.profileId}" 漂移为 "${detectedAfter.profileId}" 且重解析失败，危及已锁定节点，已原子回滚：${autoParseErr.message}`
+          });
+        } else {
+          for (const before of protectedLockedBefore) {
+            const afterNode = autoNextGraph.nodeMap[before.nodeId];
+            const autoLockLost = before.autoLocked && (!afterNode || !afterNode.autoLocked);
+            const lockInvalidated =
+              !afterNode ||
+              !afterNode.humanLocked ||
+              autoLockLost ||
+              afterNode.kind !== before.kind ||
+              afterNode.nodeRev !== before.nodeRev ||
+              afterNode.heading !== before.heading ||
+              afterNode.content !== before.content;
+            if (lockInvalidated) {
+              driftViolations.push({
+                nodeId: before.nodeId,
+                code: 'PROFILE_DRIFT_LOCK_BYPASS',
+                beforeProfileId: graph.profileId,
+                afterProfileId: detectedAfter.profileId,
+                expectedNodeRev: before.nodeRev,
+                currentNodeRev: afterNode ? afterNode.nodeRev : null,
+                detail: `补丁导致自动识别 Profile 从 "${graph.profileId}" 漂移为 "${detectedAfter.profileId}"，使已锁定节点 ${before.nodeId} 失锁或身份失效，已原子回滚`
+              });
+            }
+          }
+        }
+
+        if (driftViolations.length > 0) {
+          const failRes = {
+            ok: false,
+            docRev: beforeDocRev,
+            profileId: graph.profileId,
+            applied: [],
+            rejected: driftViolations,
+            warnings: [],
+            markdown
+          };
+          recordFeedbackIfProvided(feedbackTracker, failRes, patches);
+          return failRes;
+        }
+      }
+    }
   }
 
   const okRes = {

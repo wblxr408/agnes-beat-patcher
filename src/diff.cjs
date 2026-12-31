@@ -1,7 +1,8 @@
 'use strict';
 
 /**
- * Splits text into normalized lines while noting whether the text ends with a trailing newline.
+ * Splits text into normalized lines while preserving each line's trailing newline (`\n`) status
+ * so equality checks and hunk rendering accurately track EOF newline changes alongside other edits.
  */
 function splitLinesForDiff(text) {
   const normalized = String(text ?? '').replace(/\r\n/g, '\n');
@@ -10,8 +11,13 @@ function splitLinesForDiff(text) {
   }
   const hasTrailingNewline = normalized.endsWith('\n');
   const body = hasTrailingNewline ? normalized.slice(0, -1) : normalized;
+  const parts = body.split('\n');
+  const lines = new Array(parts.length);
+  for (let i = 0; i < parts.length; i++) {
+    lines[i] = (i < parts.length - 1 || hasTrailingNewline) ? `${parts[i]}\n` : parts[i];
+  }
   return {
-    lines: body.split('\n'),
+    lines,
     hasTrailingNewline
   };
 }
@@ -164,14 +170,6 @@ function formatUnifiedDiff(before, after, filename = 'document.md', { contextLin
     ops.push({ type: 'equal', line: aLines[ai], oldIdx: ai, newIdx: bi });
   }
 
-  // Handle trailing-newline-only difference on last line
-  const newlineDiffOnly = ops.every((o) => o.type === 'equal') && aInfo.hasTrailingNewline !== bInfo.hasTrailingNewline;
-  if (newlineDiffOnly && ops.length > 0) {
-    const last = ops.pop();
-    ops.push({ type: 'delete', line: last.line, oldIdx: last.oldIdx, newIdx: last.newIdx });
-    ops.push({ type: 'insert', line: last.line, oldIdx: last.oldIdx + 1, newIdx: last.newIdx });
-  }
-
   // Collect change ranges and expand with contextLines, merging overlapping hunks
   const ctx = Math.max(0, Number.isInteger(contextLines) ? contextLines : 3);
   const rawRanges = [];
@@ -230,16 +228,21 @@ function formatUnifiedDiff(before, after, filename = 'document.md', { contextLin
 
     for (let i = 0; i < slice.length; i++) {
       const op = slice[i];
+      const hasNewline = op.line.endsWith('\n');
+      const displayLine = hasNewline ? op.line.slice(0, -1) : op.line;
       if (op.type === 'equal') {
-        out.push(` ${op.line}`);
+        out.push(` ${displayLine}`);
+        if (!hasNewline) {
+          out.push('\\ No newline at end of file');
+        }
       } else if (op.type === 'delete') {
-        out.push(`-${op.line}`);
-        if (!aInfo.hasTrailingNewline && op.oldIdx === aLines.length - 1) {
+        out.push(`-${displayLine}`);
+        if (!hasNewline) {
           out.push('\\ No newline at end of file');
         }
       } else {
-        out.push(`+${op.line}`);
-        if (!bInfo.hasTrailingNewline && op.newIdx === bLines.length - 1) {
+        out.push(`+${displayLine}`);
+        if (!hasNewline) {
           out.push('\\ No newline at end of file');
         }
       }

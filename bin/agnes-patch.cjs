@@ -22,6 +22,7 @@ const EXIT = {
 };
 
 const CAS_REJECTION_CODES = new Set(['CAS_CONFLICT', 'CAS_MISSING_REV']);
+const OPTION_LIKE_TOKEN_RE = /^--?[A-Za-z]/;
 
 const USAGE_TEXT = [
   'Usage:',
@@ -87,7 +88,13 @@ function parseArgs(argv, { valueFlags = new Set(), boolFlags = new Set() } = {})
           if (i + 1 >= argv.length) {
             throw new CliError(`Missing value for "--${name}"`, EXIT.USAGE_ERROR);
           }
+          const nextToken = argv[i + 1];
+          if (nextToken === '--' || OPTION_LIKE_TOKEN_RE.test(nextToken)) {
+            throw new CliError(`Missing value for "--${name}" (got option "${nextToken}")`, EXIT.USAGE_ERROR);
+          }
           val = argv[++i];
+        } else if (val === '' && name !== 'instruction') {
+          throw new CliError(`Missing value for "--${name}"`, EXIT.USAGE_ERROR);
         }
         if (name === 'lock') {
           if (!flags.lock) flags.lock = [];
