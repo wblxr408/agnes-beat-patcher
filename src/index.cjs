@@ -12,6 +12,11 @@ const { computeBlastRadius } = require('./blast-radius.cjs');
 const { extractMinimalEditSlice, PatchFeedbackTracker } = require('./slice-extractor.cjs');
 const { applyBeatPatches, normalizeForPolicyCheck } = require('./patch-engine.cjs');
 const { formatUnifiedDiff } = require('./diff.cjs');
+const {
+  applyPatchesToFile,
+  restoreFromBackup,
+  createBatchPatchRunner
+} = require('./adapters.cjs');
 
 module.exports = {
   // Core Beat AST & Patching (100% backward-compatible exports)
@@ -32,5 +37,9 @@ module.exports = {
   detectDocumentProfile,
   // Runtime Adaptive Slicing & Unified Diff
   PatchFeedbackTracker,
-  formatUnifiedDiff
+  formatUnifiedDiff,
+  // Production File & Multi-Round Pipeline Adapters
+  applyPatchesToFile,
+  restoreFromBackup,
+  createBatchPatchRunner
 };

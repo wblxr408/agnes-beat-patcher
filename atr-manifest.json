@@ -3,8 +3,45 @@
   "package": "agnes-beat-patcher",
   "version": "1.0.0",
   "tools": [
-    { "name": "patch.parse_graph", "entrypoint": "bin/agnes-patch.cjs", "args": ["graph", "<draft.md>"], "deterministic": true, "token_cost": 0 },
-    { "name": "patch.blast_radius", "entrypoint": "bin/agnes-patch.cjs", "args": ["blast", "<draft.md>", "<FACT-02,ASSET-01>"], "deterministic": true, "token_cost": 0 },
-    { "name": "patch.extract_slice", "entrypoint": "bin/agnes-patch.cjs", "args": ["slice", "<draft.md>", "<BEAT-02>"], "deterministic": true, "token_cost": 0 }
+    {
+      "name": "patch.parse_graph",
+      "entrypoint": "bin/agnes-patch.cjs",
+      "args": ["graph", "<draft.md>", "--profile", "auto", "--json"],
+      "description": "Parse Markdown into an addressable Beat/Section AST with per-node SHA-256 revisions, approval locks, and bidirectional dependency graph",
+      "deterministic": true,
+      "token_cost": 0
+    },
+    {
+      "name": "patch.blast_radius",
+      "entrypoint": "bin/agnes-patch.cjs",
+      "args": ["blast", "<draft.md>", "<FACT-02,ASSET-01>", "--json"],
+      "description": "Compute deterministic multi-hop BFS blast radius for changed anchors across all document profiles",
+      "deterministic": true,
+      "token_cost": 0
+    },
+    {
+      "name": "patch.extract_slice",
+      "entrypoint": "bin/agnes-patch.cjs",
+      "args": ["slice", "<draft.md>", "<BEAT-02>", "--json"],
+      "description": "Extract a minimal-context single-node edit slice with adaptive neighbor sentence bridges and bound facts",
+      "deterministic": true,
+      "token_cost": 0
+    },
+    {
+      "name": "patch.apply",
+      "entrypoint": "bin/agnes-patch.cjs",
+      "args": ["apply", "<draft.md>", "--patches", "<patches.json>", "--dry-run", "--diff", "--json"],
+      "description": "Validate and apply atomic CAS patches with human/approval lock guards, policy checks, drift rollback, and Myers unified diff output",
+      "deterministic": true,
+      "token_cost": 0
+    },
+    {
+      "name": "patch.profiles",
+      "entrypoint": "bin/agnes-patch.cjs",
+      "args": ["profiles", "--json"],
+      "description": "List all registered document profiles, anchor namespaces, lock policies, and rhythm guardrails",
+      "deterministic": true,
+      "token_cost": 0
+    }
   ]
 }
